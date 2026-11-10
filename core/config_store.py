@@ -19,7 +19,6 @@ import os
 import base64
 import re
 import subprocess
-import tempfile
 import winreg
 
 REG_ROOT = winreg.HKEY_LOCAL_MACHINE
@@ -368,65 +367,62 @@ def _delete_autostart_task():
         pass
 
 
-# What `schtasks /Create` leaves in a task that it has no switch to change, and
-# what each has to be for a program meant to run until the user quits it:
+# ── The 72-hour limit ─────────────────────────────────────────────────────────
+# `schtasks /Create` leaves Task Scheduler's defaults in the task, and one of
+# them is ExecutionTimeLimit = PT72H: a task still running after three days is
+# KILLED. For ProxyForce that is a silent death exactly 72 hours after every
+# logon (diagnosed 2026-11-10: started by the task 11-07 09:42:17, last log line
+# 11-10 09:42:13, task result 0x41306 "terminated").
 #
-#   ExecutionTimeLimit  PT72H -> PT0S   Task Scheduler KILLS a task still running
-#       after three days. For ProxyForce that was a silent death exactly 72 hours
-#       after every logon — no error, nothing in the log, no Windows crash report,
-#       just the window and the tray icon gone (diagnosed 2026-11-10: started by
-#       the task 11-07 09:42:17, last log line 11-10 09:42:13, task result
-#       0x41306 "terminated"). PT0S means no limit.
-#   StopIfGoingOnBatteries / DisallowStartIfOnBatteries  true -> false   the same
-#       kill, and a refusal to start at all, on a laptop that is not plugged in.
-_TASK_SETTING_FIXES = (
-    ("ExecutionTimeLimit", "PT0S"),
-    ("StopIfGoingOnBatteries", "false"),
-    ("DisallowStartIfOnBatteries", "false"),
-)
+# schtasks has no switch for that setting. v2.6.0 fixed it by reading the task
+# back as XML and re-registering it from a patched copy, at every launch — and
+# Microsoft Defender's behaviour engine convicted ProxyForce.exe for exactly
+# that (Behavior:Win32/Impact.A!ml, evidence: the ProxyForce task itself),
+# quarantined the program and deleted the task. A process that rewrites its own
+# elevated logon task from a temp XML file is what persistence malware does,
+# and no amount of good intent makes the pattern look different.
+#
+# So ProxyForce no longer modifies the task. It only LOOKS (a read-only query),
+# tells the user when the limit is present, and gives them the one command that
+# removes it — run by them, with Windows' own tool. And it does not re-create a
+# task that already points at this exe, because `/Create /F` would put the
+# 72-hour default straight back on a task the user has fixed.
+
+AUTOSTART_FIX_COMMAND = (
+    "$t = Get-ScheduledTask -TaskName ProxyForce; "
+    "$t.Settings.ExecutionTimeLimit = 'PT0S'; "
+    "$t.Settings.StopIfGoingOnBatteries = $false; "
+    "$t.Settings.DisallowStartIfOnBatteries = $false; "
+    "Set-ScheduledTask -InputObject $t")
 
 
-def _harden_task_xml(xml: str):
-    """Return (xml, changed) with the settings above forced to the values a
-    long-running tray app needs. A setting that is absent is inserted: Task
-    Scheduler omits elements that are at their default, and the default for the
-    time limit is the three-day kill."""
-    changed = False
-    for name, want in _TASK_SETTING_FIXES:
-        pat = re.compile(r"(<%s>)([^<]*)(</%s>)" % (name, name))
-        m = pat.search(xml)
-        if m:
-            if m.group(2).strip() != want:
-                xml = pat.sub(lambda mm: mm.group(1) + want + mm.group(3), xml, 1)
-                changed = True
-        elif "<Settings>" in xml:
-            xml = xml.replace("<Settings>",
-                              "<Settings>\n    <%s>%s</%s>" % (name, want, name), 1)
-            changed = True
-    return xml, changed
+def parse_autostart_task_xml(xml: str) -> dict:
+    """What matters about the autostart task, from its XML definition:
+    {"command": exe path it launches, "time_limited": will Windows stop it}.
+
+    An absent ExecutionTimeLimit means the default — which IS the three-day
+    kill — so absent counts as limited."""
+    m = re.search(r"<Command>([^<]*)</Command>", xml or "")
+    command = (m.group(1) if m else "").strip().strip('"')
+    m = re.search(r"<ExecutionTimeLimit>([^<]*)</ExecutionTimeLimit>", xml or "")
+    limit = (m.group(1) if m else "PT72H").strip().upper()
+    return {"command": command, "time_limited": limit != "PT0S"}
 
 
-def harden_autostart_task() -> bool:
-    """Lift the limits Task Scheduler puts on the autostart task by default.
-
-    Read the task back as XML, fix the settings, re-register it from the XML —
-    which keeps the trigger, the action and the run-as principal exactly as
-    schtasks made them. Returns True if the task was rewritten. Best-effort and
-    silent: no task, no rights, or an unparseable answer all mean "leave it".
-
-    Called after creating the task, and at every launch so that a task created
-    by an older version is repaired the first time the fixed build runs."""
-    tmp = None
+def autostart_task_info():
+    """Read-only look at the autostart task. None if there is no task (or it
+    cannot be read); otherwise the dict from parse_autostart_task_xml. Never
+    changes anything — see the note above for why that matters."""
     try:
         q = subprocess.run(["schtasks", "/Query", "/TN", _TASK_NAME, "/XML"],
                            capture_output=True, creationflags=_NO_WINDOW,
                            timeout=15)
         if q is None or q.returncode != 0 or not q.stdout:
-            return False
+            return None
         raw = q.stdout
-        # schtasks prints the document in the console code page even though the
-        # XML declaration says UTF-16; decode leniently — only ASCII element
-        # names are touched, and the file written back is real UTF-16.
+        # schtasks prints the document in the console code page even though
+        # the XML declaration says UTF-16; only ASCII element names and a file
+        # path are read, so decode leniently.
         if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
             xml = raw.decode("utf-16", errors="replace")
         else:
@@ -434,28 +430,19 @@ def harden_autostart_task() -> bool:
                 xml = raw.decode("utf-8")
             except UnicodeDecodeError:
                 xml = raw.decode("mbcs", errors="replace")
-        xml = xml.lstrip("\ufeff\r\n ")
-        if "<Task" not in xml or "<Settings>" not in xml:
-            return False
-        xml, changed = _harden_task_xml(xml)
-        if not changed:
-            return False
-        fd, tmp = tempfile.mkstemp(prefix="pf_task_", suffix=".xml")
-        with os.fdopen(fd, "w", encoding="utf-16", newline="") as f:
-            f.write(xml)
-        c = subprocess.run(["schtasks", "/Create", "/F", "/TN", _TASK_NAME,
-                            "/XML", tmp],
-                           capture_output=True, creationflags=_NO_WINDOW,
-                           timeout=15)
-        return c is not None and c.returncode == 0
+        if "<Task" not in xml:
+            return None
+        return parse_autostart_task_xml(xml)
+    except Exception:
+        return None
+
+
+def _same_exe(a: str, b: str) -> bool:
+    try:
+        return os.path.normcase(os.path.normpath(a)) == \
+            os.path.normcase(os.path.normpath(b))
     except Exception:
         return False
-    finally:
-        if tmp:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
 
 
 def save_autostart(enabled: bool, exe_path: str):
@@ -463,9 +450,16 @@ def save_autostart(enabled: bool, exe_path: str):
 
     The task runs at logon with highest privileges, so ProxyForce starts elevated
     with no UAC prompt (see the note above). Always removes the legacy Run-key entry
-    first. All best-effort: a failure here never crashes Save."""
+    first. All best-effort: a failure here never crashes Save.
+
+    A task that already launches this exe is left exactly as it is: re-creating
+    it on every Save would reset the settings the user may have corrected (the
+    72-hour limit above), and would repeat a task registration for no reason."""
     _remove_legacy_run_entry()
     if enabled:
+        info = autostart_task_info()
+        if info and _same_exe(info.get("command", ""), exe_path):
+            return
         try:
             subprocess.run(
                 ["schtasks", "/Create", "/F", "/TN", _TASK_NAME,
@@ -474,7 +468,5 @@ def save_autostart(enabled: bool, exe_path: str):
                 capture_output=True, creationflags=_NO_WINDOW, timeout=15)
         except Exception:
             pass
-        # schtasks /Create has no switch for these; see _TASK_SETTING_FIXES.
-        harden_autostart_task()
     else:
         _delete_autostart_task()

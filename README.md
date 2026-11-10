@@ -146,6 +146,7 @@ No install wizard, no service to register. The folder can live anywhere.
 | Get more rows out of the site list | **Scanning tab → EXPAND**, or drag the divider |
 | Clear a site that was flagged wrongly | **Scanning tab → right-click the row → Allow** (takes effect immediately) |
 | See what failed to get through, and why | **Log tab → NOT FORWARDED** (also written to `proxyforce.log` as `not forwarded: …`) |
+| Stop Windows closing ProxyForce 72 hours after logon | Run once in an **administrator PowerShell**: `$t = Get-ScheduledTask -TaskName ProxyForce; $t.Settings.ExecutionTimeLimit = 'PT0S'; $t.Settings.StopIfGoingOnBatteries = $false; $t.Settings.DisallowStartIfOnBatteries = $false; Set-ScheduledTask -InputObject $t` — ProxyForce reports the limit on the **Log** tab but does not change the task itself (doing so gets it flagged by Defender) |
 | Review or undo your overrides | **Settings tab → SITE SCANNING → Allowed sites** |
 | Read engine diagnostics | **Log tab** |
 | Switch light/dark theme | Toggle in the header: ☀ Light · 🖥 Auto · 🌙 Dark |

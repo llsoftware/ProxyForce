@@ -37,9 +37,10 @@ class SaveAutostartTests(unittest.TestCase):
 
     def _last_argv(self):
         # subprocess.run(argv_list, ...) — first positional arg is the command
-        # list. The register/unregister command is always the FIRST call;
-        # enabling follows it with the hardening pass (query, then re-create).
-        return self._calls[0][0][0]
+        # list. Enabling first issues a read-only /Query (is there already a
+        # task for this exe?), so pick out the register/unregister command.
+        return next(c[0][0] for c in self._calls
+                    if "/Create" in c[0][0] or "/Delete" in c[0][0])
 
     def test_enable_creates_elevated_onlogon_task(self):
         exe = r"C:\Tools\ProxyForce\ProxyForce.exe"
@@ -89,102 +90,114 @@ class _Done:
         self.returncode, self.stdout, self.stderr = returncode, stdout, b""
 
 
-class HardenAutostartTaskTests(unittest.TestCase):
+class AutostartTaskReadOnlyTests(unittest.TestCase):
     """`schtasks /Create` leaves Task Scheduler's defaults in place, and one of
     them is "stop the task if it runs longer than 3 days" — which killed
-    ProxyForce, silently, exactly 72 hours after every logon. The task is read
-    back and re-registered without that limit (or the on-battery ones)."""
+    ProxyForce, silently, exactly 72 hours after every logon.
+
+    v2.6.0 rewrote the task to remove the limit, and Microsoft Defender
+    quarantined the program for it (a process re-registering its own elevated
+    logon task is the persistence pattern its behaviour engine looks for). So
+    the contract now is: ProxyForce may READ the task, and must never modify
+    one that already exists and points at it."""
 
     def setUp(self):
         self._orig_run = config_store.subprocess.run
+        self._orig_legacy = config_store._remove_legacy_run_entry
+        config_store._remove_legacy_run_entry = lambda: None
         self._calls = []
-        self._written = []
 
     def tearDown(self):
         config_store.subprocess.run = self._orig_run
+        config_store._remove_legacy_run_entry = self._orig_legacy
 
     def _stub(self, xml, query_rc=0, encoding="utf-8"):
         def run(argv, **kw):
             self._calls.append(argv)
             if "/Query" in argv:
                 return _Done(query_rc, xml.encode(encoding))
-            if "/XML" in argv:
-                with open(argv[-1], encoding="utf-16") as f:
-                    self._written.append(f.read())
             return _Done(0)
         config_store.subprocess.run = run
 
-    def test_xml_limits_are_lifted(self):
-        xml, changed = config_store._harden_task_xml(_TASK_XML)
-        self.assertTrue(changed)
-        self.assertIn("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", xml)
-        self.assertIn("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>", xml)
-        self.assertIn("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>", xml)
-        # Everything that is not one of those three settings is untouched.
-        self.assertIn("<RunLevel>HighestAvailable</RunLevel>", xml)
-        self.assertIn("<Priority>7</Priority>", xml)
+    # ── parsing ──
+    def test_default_task_is_time_limited(self):
+        info = config_store.parse_autostart_task_xml(_TASK_XML)
+        self.assertTrue(info["time_limited"])
+        self.assertEqual(info["command"], r"C:\pf\ProxyForce.exe")
 
-    def test_missing_setting_is_inserted(self):
+    def test_missing_limit_means_the_default_which_is_limited(self):
         """Task Scheduler omits an element that is at its default — and the
-        default time limit is the three-day kill — so absent must not be read
-        as "nothing to fix"."""
+        default time limit is the three-day kill."""
         bare = _TASK_XML.replace(
             "    <ExecutionTimeLimit>PT72H</ExecutionTimeLimit>\n", "")
-        xml, changed = config_store._harden_task_xml(bare)
-        self.assertTrue(changed)
-        self.assertIn("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", xml)
+        self.assertTrue(config_store.parse_autostart_task_xml(bare)["time_limited"])
 
-    def test_already_hardened_xml_is_left_alone(self):
-        xml, _ = config_store._harden_task_xml(_TASK_XML)
-        again, changed = config_store._harden_task_xml(xml)
-        self.assertFalse(changed)
-        self.assertEqual(again, xml)
+    def test_pt0s_is_unlimited(self):
+        fixed = _TASK_XML.replace("PT72H", "PT0S")
+        self.assertFalse(config_store.parse_autostart_task_xml(fixed)["time_limited"])
 
-    def test_task_is_reregistered_from_fixed_xml(self):
+    # ── the query ──
+    def test_info_reads_the_task(self):
         self._stub(_TASK_XML)
-        self.assertTrue(config_store.harden_autostart_task())
-        self.assertEqual(self._calls[0],
-                         ["schtasks", "/Query", "/TN", "ProxyForce", "/XML"])
-        self.assertEqual(self._calls[1][:6],
-                         ["schtasks", "/Create", "/F", "/TN", "ProxyForce", "/XML"])
-        self.assertIn("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
-                      self._written[0])
-        # The temp file does not outlive the call.
-        self.assertFalse(os.path.exists(self._calls[1][-1]))
+        self.assertEqual(config_store.autostart_task_info(),
+                         {"command": r"C:\pf\ProxyForce.exe", "time_limited": True})
 
-    def test_utf16_query_output_is_understood(self):
+    def test_info_understands_utf16_output(self):
         self._stub(_TASK_XML, encoding="utf-16")
-        self.assertTrue(config_store.harden_autostart_task())
-        self.assertIn("PT0S", self._written[0])
+        self.assertTrue(config_store.autostart_task_info()["time_limited"])
 
-    def test_healthy_task_is_not_rewritten(self):
-        xml, _ = config_store._harden_task_xml(_TASK_XML)
-        self._stub(xml)
-        self.assertFalse(config_store.harden_autostart_task())
-        self.assertEqual(len(self._calls), 1)        # the query, and nothing else
-
-    def test_no_task_is_a_quiet_no_op(self):
+    def test_info_is_none_without_a_task(self):
         self._stub("ERROR: The system cannot find the file specified.", query_rc=1)
-        self.assertFalse(config_store.harden_autostart_task())
-        self.assertEqual(len(self._calls), 1)
+        self.assertIsNone(config_store.autostart_task_info())
 
-    def test_failure_never_raises(self):
+    def test_info_never_raises(self):
         def boom(*a, **k):
             raise OSError("schtasks missing")
         config_store.subprocess.run = boom
-        self.assertFalse(config_store.harden_autostart_task())
+        self.assertIsNone(config_store.autostart_task_info())
 
-    def test_enabling_autostart_hardens_the_new_task(self):
+    def test_info_only_ever_queries(self):
+        """The whole point: nothing but a read may be issued."""
         self._stub(_TASK_XML)
-        orig = config_store._remove_legacy_run_entry
-        config_store._remove_legacy_run_entry = lambda: None
-        try:
-            config_store.save_autostart(True, r"C:\pf\ProxyForce.exe")
-        finally:
-            config_store._remove_legacy_run_entry = orig
-        self.assertIn("ONLOGON", self._calls[0])
-        self.assertIn("/Query", self._calls[1])
-        self.assertIn("/XML", self._calls[2])
+        config_store.autostart_task_info()
+        self.assertEqual(self._calls,
+                         [["schtasks", "/Query", "/TN", "ProxyForce", "/XML"]])
+
+    # ── Save ──
+    def test_existing_task_for_this_exe_is_left_untouched(self):
+        """Re-creating it would reset a limit the user has removed — and is a
+        task registration Defender has no reason to see twice."""
+        self._stub(_TASK_XML)
+        config_store.save_autostart(True, r"c:\PF\ProxyForce.exe")   # same file
+        self.assertFalse([c for c in self._calls if "/Create" in c])
+
+    def test_task_for_a_different_exe_is_replaced(self):
+        """The folder was moved: the old task launches nothing."""
+        self._stub(_TASK_XML)
+        config_store.save_autostart(True, r"D:\elsewhere\ProxyForce.exe")
+        creates = [c for c in self._calls if "/Create" in c]
+        self.assertEqual(len(creates), 1)
+        self.assertIn('"D:\\elsewhere\\ProxyForce.exe" --minimized', creates[0])
+
+    def test_no_task_yet_creates_one(self):
+        self._stub("", query_rc=1)
+        config_store.save_autostart(True, r"C:\pf\ProxyForce.exe")
+        self.assertEqual(len([c for c in self._calls if "/Create" in c]), 1)
+
+    def test_nothing_ever_registers_a_task_from_xml(self):
+        """The v2.6.0 mechanism, and the thing Defender flagged."""
+        for xml, rc in ((_TASK_XML, 0), ("", 1)):
+            self._calls.clear()
+            self._stub(xml, rc)
+            config_store.save_autostart(True, r"D:\x\ProxyForce.exe")
+            config_store.autostart_task_info()
+            for call in self._calls:
+                if "/Create" in call:
+                    self.assertNotIn("/XML", call)
+
+    def test_fix_command_removes_the_limit(self):
+        self.assertIn("ExecutionTimeLimit = 'PT0S'", config_store.AUTOSTART_FIX_COMMAND)
+        self.assertIn("Set-ScheduledTask", config_store.AUTOSTART_FIX_COMMAND)
 
 
 if __name__ == "__main__":

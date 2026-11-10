@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.join(BASE_DIR, ".."))
 from core.config_store import (
     load_config, save_config, save_autostart, auth_config_warnings,
     rep_config_warnings, consume_legacy_auto_bypass_flag,
-    harden_autostart_task,
+    autostart_task_info, AUTOSTART_FIX_COMMAND,
 )
 from core import reputation as rep
 from core import forward_failures
@@ -2108,10 +2108,11 @@ class ProxyForceApp(ctk.CTk):
         self._start_status_animation()
 
         # Task Scheduler stops a task after 72 hours unless told otherwise, and
-        # the autostart task older builds registered was never told: ProxyForce
-        # vanished three days after every logon. Repair it here, off the UI
-        # thread, so the fix reaches a task this build did not create.
-        threading.Thread(target=self._repair_autostart_task, daemon=True).start()
+        # the autostart task is registered with that default: ProxyForce
+        # vanishes three days after every logon. LOOK only (off the UI thread)
+        # and say so — changing the task from here is what got v2.6.0
+        # quarantined by Defender; see core.config_store.
+        threading.Thread(target=self._check_autostart_task, daemon=True).start()
 
         # Auto-update: nightly background check timer + reconnect after an update swap.
         threading.Thread(target=self._update_timer_loop, daemon=True).start()
@@ -3032,15 +3033,21 @@ class ProxyForceApp(ctk.CTk):
         except Exception:
             pass
 
-    def _repair_autostart_task(self):
+    def _check_autostart_task(self):
         try:
-            if harden_autostart_task():
-                _LOG.info("Autostart task repaired: removed Task Scheduler's "
-                          "72-hour run limit and on-battery stop (the cause of "
-                          "ProxyForce closing by itself after three days).")
-                self._queue.put(("log", "Autostart task repaired — Windows was "
-                                 "set to stop ProxyForce after 72 hours; that "
-                                 "limit is now removed.", "success"))
+            info = autostart_task_info()
+            if not info or not info.get("time_limited"):
+                return
+            _LOG.warning("Autostart task has Task Scheduler's 72-hour run limit: "
+                         "Windows will stop ProxyForce three days after logon. "
+                         "Fix (administrator PowerShell, once): %s",
+                         AUTOSTART_FIX_COMMAND)
+            self._queue.put(("log",
+                "Windows is set to stop ProxyForce 72 hours after each logon "
+                "(a Task Scheduler default on the autostart task). To remove "
+                "the limit, run this once in an ADMINISTRATOR PowerShell:",
+                "warning"))
+            self._queue.put(("log", AUTOSTART_FIX_COMMAND, "info"))
         except Exception:
             pass
 
