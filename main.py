@@ -25,6 +25,7 @@ from core._version import __version__ as APP_VERSION
 
 # Global mutex handle — kept alive for the process lifetime to maintain the lock.
 _SINGLE_INST_MUTEX = None
+_FAULT_LOG = None          # see _install_crash_logging
 
 
 # ─── Paths ───────────────────────────────────────────────────────────────────
@@ -62,7 +63,49 @@ def setup_logging():
             root.addHandler(handler)
     except Exception:
         pass
+    _install_crash_logging()
     return logging.getLogger("proxyforce.main")
+
+
+def _install_crash_logging():
+    """Send anything that would otherwise die silently to proxyforce.log.
+
+    The packaged app is windowed — there is no console — so an unhandled
+    exception on the main thread or a worker left no trace anywhere, and a
+    native fault (Tk, a DLL) left even less. With these, the log's last lines
+    say why the process ended instead of just stopping."""
+    log = logging.getLogger("proxyforce.crash")
+
+    def on_exception(exc, val, tb):
+        if issubclass(exc, (KeyboardInterrupt, SystemExit)):
+            return
+        log.critical("Unhandled exception — ProxyForce is exiting",
+                     exc_info=(exc, val, tb))
+
+    def on_thread_exception(args):
+        if issubclass(args.exc_type, SystemExit):
+            return
+        log.error("Unhandled exception in thread %s",
+                  getattr(args.thread, "name", "?"),
+                  exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+    sys.excepthook = on_exception
+    try:
+        import threading
+        threading.excepthook = on_thread_exception
+    except Exception:
+        pass
+    # Native crashes (access violation inside Tk or a DLL) bypass Python
+    # entirely; faulthandler writes the Python stack of every thread to a file
+    # as the process goes down. The handle is kept open for the process's life.
+    try:
+        import faulthandler
+        global _FAULT_LOG
+        _FAULT_LOG = open(os.path.join(get_data_dir(), "crash.log"), "a",
+                          encoding="utf-8")
+        faulthandler.enable(file=_FAULT_LOG, all_threads=True)
+    except Exception:
+        pass
 
 
 # ─── Admin / UAC ─────────────────────────────────────────────────────────────
@@ -131,17 +174,22 @@ def run_selftest(logger):
         print("[FAIL] could not run sing-box:", e)
         sys.exit(3)
 
-    # The blocklist is included deliberately: it is the only thing that emits a
-    # `reject` route rule and an NXDOMAIN `predefined` DNS rule, and a schema
-    # mistake there would otherwise only surface the first time a user's scanner
-    # flagged something — i.e. at the worst possible moment.
+    # The blocklist is included deliberately: it exercises the rule-set file
+    # behind the `reject` route rule and the NXDOMAIN `predefined` DNS rule, and
+    # a schema mistake there would otherwise only surface the first time a
+    # user's scanner flagged something — i.e. at the worst possible moment.
     cfg      = ProxyConfig(host="203.0.113.10", port=800, auth_type="basic",
                            username="u", password="p",
                            bypass_list=["10.0.0.0/8", "intranet.local"],
                            rep_blocklist=["evil.example", "phish.example"])
-    data     = SingBoxController(cfg)._render_config(12345)
+    ctl      = SingBoxController(cfg)
     cfg_path = os.path.join(get_data_dir(), "selftest_config.json")
     os.makedirs(get_data_dir(), exist_ok=True)
+    # Its own rule-set file, never the live one: a staged build's selftest runs
+    # while the installed copy is still enforcing blocklist.json.
+    rs_path  = ctl._write_blocklist_ruleset(
+        os.path.join(get_data_dir(), "selftest_blocklist.json"))
+    data     = ctl._render_config(12345, ruleset_path=rs_path)
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
 

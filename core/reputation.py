@@ -1037,7 +1037,12 @@ class ReputationScanner(object):
             failing = ", ".join(s["label"] for s in live if s["state"] == P_ERROR)
             return P_ERROR, f"Not reachable: {failing}"
         if any(s["state"] == P_LIMITED for s in live):
-            return P_LIMITED, "Scanning, with one source rationed"
+            # Say which source and why: "rationed" alone sends people looking
+            # for a fault, when it means a daily budget is spent or a feed
+            # could not refresh — and every other source is still checking.
+            why = "; ".join(f"{s['label']}: {s['detail']}" for s in live
+                            if s["state"] == P_LIMITED)
+            return P_LIMITED, f"Scanning, on a reduced budget — {why}"
         st = self.stats()
         return P_OK, (f"Scanning · {st['known_good']:,} known good, "
                       f"{st['flagged']:,} flagged")

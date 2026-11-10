@@ -215,6 +215,21 @@ def _singbox_dir() -> str:
     return os.path.join(_data_dir(), "singbox")
 
 
+# Flagged hosts live in a sing-box *local rule-set* file rather than inline in
+# config.json. sing-box watches a local rule-set and reloads it when the file
+# changes (verified against the bundled 1.13.12: the new rules are enforced
+# well inside a second, for an in-place write and for an atomic replace), so a
+# block — or an override that lifts one — takes effect WITHOUT restarting the
+# engine. Inline rules needed a restart, which tears down the TUN and drops
+# every open connection for 10-40 s; that is why blocking used to wait behind
+# a button instead of just happening.
+BLOCK_RULESET_TAG = "pf-blocklist"
+
+
+def _blocklist_ruleset_path() -> str:
+    return os.path.join(_singbox_dir(), "blocklist.json")
+
+
 def _find_singbox_exe() -> Optional[str]:
     """Locate the bundled sing-box.exe across frozen-onedir and source layouts."""
     candidates: List[str] = []
@@ -514,6 +529,7 @@ class SingBoxController:
         self._proxy_connect_host = ""  # corp proxy IP resolved pre-DNS-hijack (forward proxy)
         self._exit_code = 0
         self._stop_event = threading.Event()
+        self._blocklist_lock = threading.Lock()
         self._monitor: Optional[threading.Thread] = None
         # _seen_conn_ids is pruned to the CURRENTLY-ACTIVE ids each poll so it stays
         # bounded on long runs; _total_connections is the monotonic lifetime count.
@@ -599,12 +615,55 @@ class SingBoxController:
 
     # ── config rendering ────────────────────────────────────────────────────────
 
-    def _render_config(self, clash_port: int) -> dict:
+    def _blocklist_ruleset(self) -> dict:
+        """The block list as a sing-box source-format rule-set document.
+
+        An empty list is `rules: []`, which matches nothing — the rule-set (and
+        the rules that reference it) exist from the first start, so the very
+        first detection can be enforced live rather than needing a restart to
+        introduce the rule."""
+        domains = self._normalized_blocklist()
+        return {"version": 3,
+                "rules": [{"domain_suffix": domains}] if domains else []}
+
+    def _write_blocklist_ruleset(self, path: str = None) -> str:
+        """Write the rule-set file sing-box enforces (and hot-reloads).
+
+        Atomic (temp file + os.replace) so sing-box can never read a half-
+        written document; serialised because a scan worker's verdict and a
+        Settings save can both land here."""
+        path = path or _blocklist_ruleset_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with self._blocklist_lock:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._blocklist_ruleset(), f)
+            os.replace(tmp, path)
+        return path
+
+    def update_blocklist(self, blocklist, allowlist=None) -> bool:
+        """Apply a changed block list (and, optionally, override list) to the
+        RUNNING engine. Returns False if the rule-set file could not be written,
+        in which case the change only takes effect at the next engine start.
+
+        No restart: sing-box reloads the rule-set file on change, so nothing
+        else on the machine notices."""
+        self.config.rep_blocklist = list(blocklist or [])
+        if allowlist is not None:
+            self.config.rep_allowlist = list(allowlist or [])
+        try:
+            self._write_blocklist_ruleset()
+            return True
+        except Exception as e:
+            self._log(f"Could not update the live block list: {e}", "error")
+            return False
+
+    def _render_config(self, clash_port: int, ruleset_path: str = None) -> dict:
         cfg = self.config
         sbdir = _singbox_dir()
+        ruleset_path = ruleset_path or _blocklist_ruleset_path()
 
         bypass_cidrs, bypass_domains, _bypass_warnings = self._normalized_bypass()
-        blocked_domains = self._normalized_blocklist()
 
         # ── DNS: EVERYTHING goes to fakeip, bypass domains included ──
         # Bypass domains deliberately do NOT get real resolution here. Keeping
@@ -644,9 +703,10 @@ class SingBoxController:
         # means the client gives up immediately with a name error instead of
         # burning a connection attempt on a fakeip that will be rejected. Must
         # precede the blanket A → fakeip rule, which matches everything.
-        if blocked_domains:
-            dns_rules.append({"domain_suffix": blocked_domains,
-                              "action": "predefined", "rcode": "NXDOMAIN"})
+        # The hosts themselves are in the rule-set file (see BLOCK_RULESET_TAG),
+        # so this rule is rendered unconditionally and never changes.
+        dns_rules.append({"rule_set": BLOCK_RULESET_TAG,
+                          "action": "predefined", "rcode": "NXDOMAIN"})
         dns_rules.append({"query_type": ["A"], "server": "fakeip"})
 
         # ── route rules ──
@@ -667,9 +727,7 @@ class SingBoxController:
         # range — first match wins in sing-box, and a block should be the first
         # thing that matches. `reject` is the same action already used for UDP
         # at the end of this list.
-        if blocked_domains:
-            route_rules.append({"domain_suffix": blocked_domains,
-                                "action": "reject"})
+        route_rules.append({"rule_set": BLOCK_RULESET_TAG, "action": "reject"})
         # Never route traffic destined to the proxy server itself back through the
         # proxy — send it DIRECT (covers raw-IP proxy hosts; prevents any loop).
         # Also cover the pre-resolved real IP when cfg.host is a hostname (resolved
@@ -816,6 +874,8 @@ class SingBoxController:
                 {"type": "direct", "tag": "direct"},
             ],
             "route": {
+                "rule_set": [{"type": "local", "tag": BLOCK_RULESET_TAG,
+                              "format": "source", "path": ruleset_path}],
                 "rules": route_rules,
                 "final": "proxy-out",
                 # strategy: prefer_ipv4 — dial-time resolution for the `direct`
@@ -836,6 +896,9 @@ class SingBoxController:
         sbdir = _singbox_dir()
         os.makedirs(sbdir, exist_ok=True)
         cfg_path = os.path.join(sbdir, "config.json")
+        # Before the config that references it: sing-box refuses to start on a
+        # missing rule-set file.
+        self._write_blocklist_ruleset()
         data = self._render_config(clash_port)
         with open(cfg_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
@@ -943,6 +1006,24 @@ class SingBoxController:
         except Exception:
             pass
 
+        # The local HTTP forward-proxy must be LISTENING before sing-box is: the
+        # rendered config sends all TUN-captured port-80 traffic to it, and the
+        # first thing to arrive on a brand-new network adapter is Windows' own
+        # connectivity probe (NCSI, http://www.msftconnecttest.com). It used to
+        # start in _run_steady_state, ~4 s after the TUN came up; the probe
+        # landed in that gap, got "connection refused" (6 of them in the
+        # 2026-11-10 log), and Windows declared the network to have NO INTERNET
+        # until a re-probe ~45 s later. Anything that asks Windows rather than
+        # trying for itself — Creative Cloud, Store, Spotlight, Teams — showed
+        # "no connection" every time ProxyForce started. It only needs a
+        # loopback port and the proxy's address, so nothing stops it going first.
+        self._start_http_proxy()
+        try:
+            self._launch_until_ready(sb, cfg_path)
+        finally:
+            self._stop_http_proxy()
+
+    def _launch_until_ready(self, sb: str, cfg_path: str):
         for attempt in range(1, _LAUNCH_ATTEMPTS + 1):
             if self._stop_event.is_set():
                 return
@@ -1043,9 +1124,12 @@ class SingBoxController:
         # any user traffic — do not rely on auto_route alone (it under-installed
         # these on Win 10, the root cause of "green but no capture").
         self._enforce_capture_routes()
-        # Bring up the local plaintext-HTTP forward proxy BEFORE the system-proxy
-        # takeover (the takeover points the http= entry at it). See _start_http_proxy.
-        self._start_http_proxy()
+        # The local plaintext-HTTP forward proxy is normally up already (started
+        # in _supervise, before sing-box). This covers the case where that
+        # attempt failed: it must exist BEFORE the system-proxy takeover, which
+        # points the http= entry at it. See _start_http_proxy.
+        if self._http_proxy is None:
+            self._start_http_proxy()
         # v2.1.9: take over the Windows system proxy. While a system proxy is set,
         # cooperating apps (browsers) send traffic STRAIGHT to it and never produce
         # the "direct" traffic the TUN captures — they bypass ProxyForce entirely.
@@ -1264,8 +1348,8 @@ class SingBoxController:
         many were closed.
 
         Used when a verdict arrives for a site that is already open: the reject
-        route rule only applies from the next engine start, so without this a
-        flagged host stays connected until the user restarts."""
+        rule (see update_blocklist) only stops NEW connections, so without this
+        a flagged host keeps the connections it already has."""
         data = self._clash_get("/connections")
         if not data:
             return 0

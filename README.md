@@ -144,7 +144,8 @@ No install wizard, no service to register. The folder can live anywhere.
 | See which sources have checked a host | **Scanning tab** — the Feeds / GSB / VT columns |
 | Check scanner health & API key usage | **Scanning tab** — SOURCES, with each key's daily budget |
 | Get more rows out of the site list | **Scanning tab → EXPAND**, or drag the divider |
-| Clear a site that was flagged wrongly | **Scanning tab → right-click the row → Allow**, then **Apply Rule Changes** |
+| Clear a site that was flagged wrongly | **Scanning tab → right-click the row → Allow** (takes effect immediately) |
+| See what failed to get through, and why | **Log tab → NOT FORWARDED** (also written to `proxyforce.log` as `not forwarded: …`) |
 | Review or undo your overrides | **Settings tab → SITE SCANNING → Allowed sites** |
 | Read engine diagnostics | **Log tab** |
 | Switch light/dark theme | Toggle in the header: ☀ Light · 🖥 Auto · 🌙 Dark |
@@ -230,15 +231,18 @@ whole tab to the list, and **COLLAPSE** puts it back.
 ### What happens on a detection
 
 1. A tray notification and a red line in the Dashboard feed, immediately.
-2. Every **live** connection to that host is closed via the Clash API.
-3. The host is added to the block list and saved.
-4. The blocking rule itself (a sing-box `reject` route rule plus an NXDOMAIN DNS
-   rule) applies from the **next Start**. Use **Scanning → Apply Rule Changes Now** to
-   take it immediately — that restarts the engine, which drops every open
-   connection and takes roughly 10–40 seconds.
+2. The host is added to the block list and saved.
+3. The block takes effect **at once, by itself** — a sing-box `reject` route
+   rule plus an NXDOMAIN DNS rule. Nothing to press, and no reconnect.
+4. Every **live** connection to that host is closed via the Clash API.
 
-The restart is deliberately a button and never automatic: a background scan
-should not be able to drop your network on its own.
+The blocked hosts live in a sing-box *rule-set file*
+(`%ProgramData%\ProxyForce\singbox\blocklist.json`) that the engine watches and
+reloads when it changes — measured at 0.1–0.2 s against the bundled 1.13.12 —
+so a block never needs the engine restarted. (It used to: the rules were
+written into `config.json`, loading that means a restart, a restart drops every
+connection for 10–40 seconds, and so blocking waited behind an **Apply** button.)
+That button now only appears if the rule-set file could not be written.
 
 ### Clearing a false positive
 
@@ -258,10 +262,8 @@ things:
    an override at all. The row reads `★ allowed` from then on, and the marks
    from whichever source flagged it stay visible — you disagreed with a source,
    you did not erase what it said.
-3. **Stages the engine restart**, because the `reject` rule the running engine
-   loaded is still live. Press **APPLY RULE CHANGES NOW** on the Scanning tab to
-   take it — same 10–40 second reconnect as applying a block, and for the same
-   reason it is a button and not automatic.
+3. **Lifts the block at once.** The engine reloads its block rule-set, so the
+   site is reachable again within a second — no restart, nothing to press.
 
 Every override is a line in **Settings → SITE SCANNING → Allowed sites**, which
 is where you go to review them or type one in ahead of time. That list is the

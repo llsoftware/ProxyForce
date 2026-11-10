@@ -11,8 +11,10 @@ import queue
 import re
 import time
 from datetime import datetime
+import logging
 import tkinter as tk
 from tkinter import messagebox, filedialog, ttk
+from tkinter import font as tkfont
 
 import customtkinter as ctk
 
@@ -22,8 +24,10 @@ sys.path.insert(0, os.path.join(BASE_DIR, ".."))
 from core.config_store import (
     load_config, save_config, save_autostart, auth_config_warnings,
     rep_config_warnings, consume_legacy_auto_bypass_flag,
+    harden_autostart_task,
 )
 from core import reputation as rep
+from core import forward_failures
 from core.singbox_controller import (
     SingBoxController, SingBoxState, make_proxy_config, normalize_bypass_entry,
     probe_connect, _CONNECT_PROBE_PORTS,
@@ -68,9 +72,11 @@ except ImportError:
     _HAS_TRAY = False
 
 _APP_VERSION = _PF_VERSION
+_LOG = logging.getLogger("proxyforce.gui")
 DATA_DIR    = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "ProxyForce")
 SINGBOX_LOG = os.path.join(DATA_DIR, "singbox", "singbox.log")
 _ANSI_RE    = re.compile(r"\x1b\[[0-9;]*m")
+_SB_LOG_READ_MAX = 512 * 1024   # engine-log bytes consumed per 2 s poll
 ANIM_INTERVAL_MS = 125  # sidebar pulse cadence while a state is animating (8 fps)
 
 
@@ -527,6 +533,143 @@ class ConnectionFeed(ctk.CTkFrame):
         self._apply_tags()
 
 
+class FailuresPanel(ctk.CTkFrame):
+    """Destinations a connection was attempted to and did NOT get through.
+
+    The answer to "this app says it has no connection — is ProxyForce dropping
+    it?". One row per destination, newest first, with the cause in words: the
+    proxy refusing it, the proxy not answering, a bypassed host unreachable
+    directly. Local-network noise is hidden unless asked for."""
+
+    _ROWS = 5
+
+    def __init__(self, parent, **kwargs):
+        super().__init__(parent, fg_color=THEME["card"], corner_radius=10,
+                         border_width=1, border_color=THEME["border"], **kwargs)
+        self._log = forward_failures.FailureLog()
+        self._dirty = False
+
+        hdr = ctk.CTkFrame(self, fg_color="transparent")
+        hdr.pack(fill="x", padx=14, pady=(10, 4))
+        ctk.CTkLabel(hdr, text="NOT FORWARDED",
+                     font=ctk.CTkFont("Consolas", 10, weight="bold"),
+                     text_color=THEME["muted"]).pack(side="left")
+        self._count_var = tk.StringVar(value="nothing has failed")
+        self._count_lbl = ctk.CTkLabel(hdr, textvariable=self._count_var,
+                                       font=ctk.CTkFont("Consolas", 10),
+                                       text_color=THEME["muted"])
+        self._count_lbl.pack(side="left", padx=(10, 0))
+
+        clr = ctk.CTkLabel(hdr, text="CLEAR",
+                           font=ctk.CTkFont("Consolas", 10, weight="bold"),
+                           text_color=THEME["muted"], cursor="hand2")
+        clr.pack(side="right")
+        clr.bind("<Button-1>", lambda e: self.clear())
+        clr.bind("<Enter>", lambda e: clr.configure(text_color=THEME["accent"]))
+        clr.bind("<Leave>", lambda e: clr.configure(text_color=THEME["muted"]))
+
+        self._scope_var = tk.StringVar(value="Internet")
+        ctk.CTkSegmentedButton(
+            hdr, values=["Internet", "+ Local network"],
+            variable=self._scope_var, command=lambda _v: self._render(),
+            font=ctk.CTkFont("Segoe UI", 10),
+            fg_color=THEME["input_bg"], selected_color=THEME["accent_dk"],
+            selected_hover_color=THEME["accent"],
+            unselected_color=THEME["input_bg"],
+            unselected_hover_color=THEME["nav_hover"],
+            height=22).pack(side="right", padx=(0, 14))
+
+        note = ctk.CTkLabel(
+            self, anchor="w", justify="left",
+            text="Connections ProxyForce handled that failed, and why. An app "
+                 "that is missing from the Dashboard feed altogether never "
+                 "reached ProxyForce.",
+            font=ctk.CTkFont("Consolas", 9), text_color=THEME["muted"])
+        note.pack(fill="x", padx=14, pady=(0, 4))
+        _wrap_to(note, self, reserve=28)
+
+        self._wrap = tk.Frame(self, bg=cc("input_bg"))
+        self._wrap.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        self._font = tkfont.Font(family="Consolas", size=9)
+        cols = ("dest", "via", "fails", "why", "seen")
+        # Shares SitesPanel's style: one definition of what a table looks like.
+        self._tree = ttk.Treeview(self._wrap, columns=cols, show="headings",
+                                  style="ProxyForce.Sites.Treeview",
+                                  selectmode="browse", height=self._ROWS)
+        self._col_chars = {"dest": 34, "via": 8, "fails": 7, "seen": 11}
+        for key, text, anchor in (("dest", "Destination", "w"),
+                                  ("via", "Via", "w"), ("fails", "Fails", "e"),
+                                  ("why", "Why", "w"), ("seen", "Last", "w")):
+            self._tree.heading(key, text=text)
+            self._tree.column(key, anchor=anchor, minwidth=40, stretch=False)
+        self._sb = tk.Scrollbar(self._wrap, command=self._tree.yview)
+        self._tree.configure(yscrollcommand=self._sb.set)
+        self._wrap.grid_rowconfigure(0, weight=1)
+        self._wrap.grid_columnconfigure(0, weight=1)
+        self._tree.grid(row=0, column=0, sticky="nsew")
+        self._sb.grid(row=0, column=1, sticky="ns")
+        self._tree.bind("<Configure>", self._fit_columns, add="+")
+        self.repaint_theme()
+
+    def feed(self, line: str):
+        """Offer one engine-log line; returns (failure, should_log) or None."""
+        hit = self._log.feed(line)
+        if hit is not None:
+            self._dirty = True
+        return hit
+
+    def refresh(self):
+        """Repaint if anything changed since the last call (one repaint per
+        log poll, however many lines it carried)."""
+        if self._dirty:
+            self._dirty = False
+            self._render()
+
+    def _render(self):
+        include_lan = self._scope_var.get() != "Internet"
+        rows = self._log.items(include_lan=include_lan)
+        self._tree.delete(*self._tree.get_children(""))
+        for f in rows[:200]:
+            self._tree.insert("", "end", values=(
+                f.dest, f.route, f"{f.count:,}", f.reason, _ago(f.last_seen)),
+                tags=("lan" if f.lan else "bad",))
+        shown, lan = self._log.counts()
+        if not shown and not lan:
+            text, colour = "nothing has failed", "muted"
+        else:
+            text = f"{shown:,} destination{'s' if shown != 1 else ''}"
+            if lan:
+                text += f" · {lan:,} local-network hidden" if not include_lan \
+                        else f" · {lan:,} local-network"
+            colour = "red" if shown else "muted"
+        self._count_var.set(text)
+        self._count_lbl.configure(text_color=THEME[colour])
+
+    def _fit_columns(self, _event=None):
+        width = self._tree.winfo_width()
+        if width <= 1:
+            return
+        char = max(1, self._font.measure("0"))
+        fixed = 0
+        for key, chars in self._col_chars.items():
+            fixed += chars * char
+            self._tree.column(key, width=chars * char)
+        self._tree.column("why", width=max(20 * char, width - fixed - 4))
+
+    def clear(self):
+        self._log.clear()
+        self._dirty = False
+        self._render()
+
+    def repaint_theme(self):
+        ib = cc("input_bg")
+        self._wrap.configure(bg=ib)
+        self._tree.tag_configure("bad", foreground=cc("red"))
+        self._tree.tag_configure("lan", foreground=cc("muted"))
+        self._sb.configure(bg=cc("border"), troughcolor=ib,
+                           activebackground=cc("muted"))
+
+
 class SitesPanel(ctk.CTkFrame):
     """A live, deduplicated table of every host connected to.
 
@@ -616,25 +759,36 @@ class SitesPanel(ctk.CTkFrame):
                 + tuple(c for c, _n, _t in _CHECK_COLS) + ("seen",))
         self._tree = ttk.Treeview(self._wrap, columns=cols, show="headings",
                                   style=self._style_name, selectmode="browse")
-        layout = [("host",  "Host",       240, "w"),
-                  ("conns", "Conns",       52, "e"),
-                  ("route", "Route",       66, "w"),
-                  ("rep",   "Reputation", 112, "w")]
+        # Widths in CHARACTERS of the table font, not pixels: the font is sized
+        # in points, so on a 150 % display a pixel width that fitted "Last seen"
+        # at 100 % cut it in half.
+        self._font = tkfont.Font(family="Consolas", size=9)
+        layout = [("host",  "Host",       34, "w"),
+                  ("conns", "Conns",       7, "e"),
+                  ("route", "Route",       9, "w"),
+                  ("rep",   "Reputation", 16, "w")]
         # Narrow on purpose: one glyph each, and the host column is the one
         # worth the width.
-        layout += [(c, t, 52, "center") for c, _n, t in _CHECK_COLS]
-        layout += [("seen", "Last seen", 86, "w")]
-        for key, text, width, anchor in layout:
+        layout += [(c, t, 7, "center") for c, _n, t in _CHECK_COLS]
+        layout += [("seen", "Last seen", 12, "w")]
+        self._col_chars = {key: chars for key, _t, chars, _a in layout}
+        for key, text, _chars, anchor in layout:
             self._tree.heading(key, text=text,
                                command=lambda k=key: self._sort_by(k))
-            self._tree.column(key, width=width, anchor=anchor, minwidth=40,
-                              stretch=(key == "host"))
+            self._tree.column(key, anchor=anchor, minwidth=40, stretch=False)
 
         self._sb = tk.Scrollbar(self._wrap, command=self._tree.yview)
-        self._tree.configure(yscrollcommand=self._sb.set)
-        self._sb.pack(side="right", fill="y")
-        self._tree.pack(fill="both", expand=True)
+        self._hsb = tk.Scrollbar(self._wrap, orient="horizontal",
+                                 command=self._tree.xview)
+        self._hsb_shown = False
+        self._tree.configure(yscrollcommand=self._sb.set,
+                             xscrollcommand=self._hscroll)
+        self._wrap.grid_rowconfigure(0, weight=1)
+        self._wrap.grid_columnconfigure(0, weight=1)
+        self._tree.grid(row=0, column=0, sticky="nsew")
+        self._sb.grid(row=0, column=1, sticky="ns")
         self._tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+        self._tree.bind("<Configure>", self._fit_columns, add="+")
 
         self._menu = tk.Menu(self, tearoff=0)
         # Button-3 everywhere; Button-2 as well, because a three-button mouse is
@@ -645,6 +799,51 @@ class SitesPanel(ctk.CTkFrame):
         self._sort_key = "seen"
         self._records = {}      # host -> SiteRecord
         self.repaint_theme()
+
+    # ── layout ───────────────────────────────────────────────────────────────
+    def _fit_columns(self, _event=None):
+        """Size the columns to the width the table has.
+
+        Every column but Host has a fixed job and a fixed width; Host takes
+        what is left. ttk's own `stretch` only ever grows a column — shrink
+        the window and the right-hand columns slid out of view with nothing to
+        scroll them back — so the arithmetic is done here on every resize."""
+        width = self._tree.winfo_width()
+        if width <= 1:
+            return
+        char = max(1, self._font.measure("0"))
+        fixed = 0
+        for key, chars in self._col_chars.items():
+            if key == "host":
+                continue
+            w = chars * char
+            fixed += w
+            if self._tree.column(key, "width") != w:
+                self._tree.column(key, width=w)
+        # 4 px: the tree's own border. Without it the columns are that much
+        # wider than the view and the horizontal scrollbar never goes away.
+        host = max(14 * char, width - fixed - 4)
+        if self._tree.column("host", "width") != host:
+            self._tree.column("host", width=host)
+
+    def useful_height(self, rows: int = 6) -> int:
+        """Height this panel needs to show `rows` table rows under its header
+        — what the Scanning tab reserves for it when space is short."""
+        row = self._font.metrics("linespace") + 8
+        chrome = self.winfo_reqheight() - self._tree.winfo_reqheight()
+        return max(0, chrome) + (rows + 1) * row
+
+    def _hscroll(self, first, last):
+        """Show the horizontal scrollbar only while columns are out of view —
+        i.e. when the window is too narrow even for the minimum Host width."""
+        self._hsb.set(first, last)
+        need = float(first) > 0.0 or float(last) < 1.0
+        if need != self._hsb_shown:
+            self._hsb_shown = need
+            if need:
+                self._hsb.grid(row=1, column=0, sticky="ew")
+            else:
+                self._hsb.grid_remove()
 
     # ── data ─────────────────────────────────────────────────────────────────
     def upsert(self, record):
@@ -823,8 +1022,11 @@ class SitesPanel(ctk.CTkFrame):
         except Exception:
             pass
         self._style.configure(self._style_name, background=ib, fieldbackground=ib,
-                              foreground=txt, borderwidth=0, rowheight=22,
-                              font=("Consolas", 9))
+                              foreground=txt, borderwidth=0,
+                              # From the font, so rows are not cramped (or
+                              # clipped) at a display scale above 100 %.
+                              rowheight=self._font.metrics("linespace") + 8,
+                              font=self._font)
         self._style.configure(self._style_name + ".Heading",
                               background=cc("card2"), foreground=cc("muted"),
                               relief="flat", font=("Segoe UI", 9, "bold"))
@@ -839,6 +1041,7 @@ class SitesPanel(ctk.CTkFrame):
         self._tree.tag_configure("warn", foreground=cc("yellow"))
         self._tree.tag_configure("plain", foreground=txt)
         self._sb.configure(bg=border, troughcolor=ib, activebackground=cc("muted"))
+        self._hsb.configure(bg=border, troughcolor=ib, activebackground=cc("muted"))
         self._menu.configure(bg=cc("card2"), fg=txt, activebackground=cc("accent_dk"),
                              activeforeground=txt, borderwidth=0,
                              activeborderwidth=0, font=("Segoe UI", 9))
@@ -925,10 +1128,15 @@ class _ProviderRow(ctk.CTkFrame):
             0, 0, 0, self._BAR_H, fill=cc("green"), outline="", state="hidden")
 
         self._detail_var = tk.StringVar(value="")
-        ctk.CTkLabel(bot, textvariable=self._detail_var, anchor="w",
-                     justify="left", font=ctk.CTkFont("Consolas", 10),
-                     text_color=THEME["muted"]).pack(side="left", fill="x",
-                                                     expand=True)
+        detail = ctk.CTkLabel(bot, textvariable=self._detail_var, anchor="w",
+                              justify="left", font=ctk.CTkFont("Consolas", 10),
+                              text_color=THEME["muted"])
+        detail.pack(side="left", fill="x", expand=True)
+        # Wrap in the room left beside the budget meter rather than running
+        # under it and off the edge of the card.
+        _wrap_to(detail, bot, reserve=lambda: (
+            self._meter.winfo_reqwidth() + 16
+            if self._meter.winfo_manager() else 0))
 
     def update_status(self, st: dict, detail_line: str):
         colour_key, label = _PSTATE_UI.get(st["state"], _PSTATE_UI[rep.P_OFF])
@@ -981,6 +1189,96 @@ class _ProviderRow(ctk.CTkFrame):
         self._paint_bar()
 
 
+def _wrap_to(label, container, reserve=0, minimum=160):
+    """Keep a CTkLabel's wrap width equal to the room it actually has.
+
+    A label with no wraplength is one long line, and pack simply cuts off
+    whatever does not fit — at a narrow window (or a high display scale) the
+    end of the sentence was just gone. `reserve` is width, in screen pixels,
+    that something else on the same row needs; it may be a callable."""
+    def fit(event):
+        try:
+            taken = reserve() if callable(reserve) else reserve
+            scale = label._get_widget_scaling()     # wraplength is pre-scaling
+            label.configure(wraplength=max(minimum,
+                                           int((event.width - taken) / scale)))
+        except Exception:
+            pass
+    container.bind("<Configure>", fit, add="+")
+
+
+class _AutoScrollFrame(tk.Frame):
+    """A frame that scrolls vertically only when its content does not fit.
+
+    Build into `.body`. With room to spare it behaves like a plain frame — no
+    scrollbar, no wasted column. When it is given less height than the content
+    needs, a scrollbar appears and the mouse wheel works, instead of the bottom
+    of the content being silently clipped out of reach."""
+
+    def __init__(self, parent, bg_key="bg", on_resize=None):
+        super().__init__(parent, bg=cc(bg_key))
+        self._bg_key = bg_key
+        self._on_resize = on_resize
+        self._shown = False
+        self._need = 0
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+        self._canvas = tk.Canvas(self, highlightthickness=0, bd=0,
+                                 bg=cc(bg_key), height=1)
+        self._canvas.grid(row=0, column=0, sticky="nsew")
+        self._sb = ctk.CTkScrollbar(self, command=self._canvas.yview, width=12,
+                                    fg_color="transparent",
+                                    button_color=THEME["border"],
+                                    button_hover_color=THEME["muted"])
+        self._canvas.configure(yscrollcommand=self._sb.set)
+        self.body = tk.Frame(self._canvas, bg=cc(bg_key))
+        self._win = self._canvas.create_window(0, 0, anchor="nw",
+                                               window=self.body)
+        self.body.bind("<Configure>", self._sync)
+        self._canvas.bind("<Configure>", self._sync)
+
+    def content_height(self) -> int:
+        return self.body.winfo_reqheight()
+
+    def _sync(self, _event=None):
+        need = self.body.winfo_reqheight()
+        have = self._canvas.winfo_height()
+        width = self._canvas.winfo_width()
+        self._canvas.itemconfigure(self._win, width=width)
+        self._canvas.configure(scrollregion=(0, 0, width, need))
+        show = need > have + 2
+        if show != self._shown:
+            self._shown = show
+            if show:
+                self._sb.grid(row=0, column=1, sticky="ns")
+            else:
+                self._sb.grid_remove()
+                self._canvas.yview_moveto(0)
+        if need != self._need:
+            self._need = need
+            if self._on_resize:
+                self._on_resize()
+
+    def bind_wheel(self):
+        """Call once the content is built: the wheel event goes to whichever
+        child is under the pointer, so every one of them has to forward it."""
+        def wheel(event):
+            if self._shown:
+                self._canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+
+        def walk(widget):
+            widget.bind("<MouseWheel>", wheel, add="+")
+            for child in widget.winfo_children():
+                walk(child)
+        walk(self._canvas)
+
+    def repaint_theme(self):
+        bg = cc(self._bg_key)
+        self.configure(bg=bg)
+        self._canvas.configure(bg=bg)
+        self.body.configure(bg=bg)
+
+
 class ScanPanel(ctk.CTkFrame):
     """The Scanning tab: overall state, coverage counters, per-provider health
     and the per-host rollup.
@@ -993,23 +1291,28 @@ class ScanPanel(ctk.CTkFrame):
 
     _TOP_MIN = 80       # floor for the summary pane; EXPAND aims at the hero
     _SITES_MIN = 120
+    _SITES_SHARE = 0.6  # most of the tab the table may claim when space is short
 
     def __init__(self, parent, on_apply_blocks=None, on_override=None, **kwargs):
         super().__init__(parent, fg_color=THEME["bg"], corner_radius=0, **kwargs)
         self._on_apply_blocks = on_apply_blocks
         self._expanded = False
-        self._restore_y = 0
+        self._user_y = None     # where the user dragged the divider, if they did
 
         self._split = tk.PanedWindow(self, orient="vertical", bg=cc("bg"),
                                      bd=0, sashwidth=8, sashrelief="flat",
                                      sashpad=0, showhandle=False,
                                      opaqueresize=True)
         self._split.pack(fill="both", expand=True)
-        self._top = tk.Frame(self._split, bg=cc("bg"))
+        # The summary scrolls when it is given less height than it needs — a
+        # small window or a high display scale used to push its lower half,
+        # and the table under it, out of the window with no way to reach them.
+        self._top = _AutoScrollFrame(self._split, on_resize=self._queue_fit)
+        top = self._top.body
         self._bottom = tk.Frame(self._split, bg=cc("bg"))
 
         # Hero
-        self._hero = ctk.CTkFrame(self._top, fg_color=THEME["card"],
+        self._hero = ctk.CTkFrame(top, fg_color=THEME["card"],
                                   corner_radius=12, border_width=1,
                                   border_color=THEME["border"])
         self._hero.pack(fill="x", padx=20, pady=(12, 8))
@@ -1024,9 +1327,11 @@ class ScanPanel(ctk.CTkFrame):
         self._hero_lbl.pack(anchor="w")
 
         self._hero_detail = tk.StringVar(value="Site scanning is disabled.")
-        ctk.CTkLabel(inner, textvariable=self._hero_detail, anchor="w",
-                     font=ctk.CTkFont("Segoe UI", 11),
-                     text_color=THEME["muted"]).pack(anchor="w", pady=(2, 0))
+        detail = ctk.CTkLabel(inner, textvariable=self._hero_detail, anchor="w",
+                              justify="left", font=ctk.CTkFont("Segoe UI", 11),
+                              text_color=THEME["muted"])
+        detail.pack(anchor="w", pady=(2, 0))
+        _wrap_to(detail, inner)
 
         self._apply_btn = ctk.CTkButton(
             inner, text="APPLY RULE CHANGES NOW", width=210, height=30,
@@ -1036,14 +1341,14 @@ class ScanPanel(ctk.CTkFrame):
         # Only shown when changes are pending — see set_pending_rules.
 
         # Coverage counters
-        self._counts = _CountStrip(self._top, (
+        self._counts = _CountStrip(top, (
             ("sites", "sites seen"), ("good", "known good"),
             ("bad", "flagged"), ("allowed", "overrides"),
             ("queue", "queued")))
         self._counts.pack(fill="x", padx=24, pady=(0, 10))
 
         # Providers
-        box = ctk.CTkFrame(self._top, fg_color=THEME["card"], corner_radius=10,
+        box = ctk.CTkFrame(top, fg_color=THEME["card"], corner_radius=10,
                            border_width=1, border_color=THEME["border"])
         box.pack(fill="x", padx=20, pady=(0, 6))
         box_hdr = ctk.CTkFrame(box, fg_color="transparent")
@@ -1074,22 +1379,73 @@ class ScanPanel(ctk.CTkFrame):
         # and everything the divider gives up, goes to the table.
         self._split.add(self._top, minsize=self._TOP_MIN, stretch="never")
         self._split.add(self._bottom, minsize=self._SITES_MIN, stretch="always")
+        self._top.bind_wheel()
+
+        self._fit_job = None
+        self._split.bind("<Configure>", lambda e: self._queue_fit(), add="+")
+        self._split.bind("<ButtonRelease-1>", self._sash_released, add="+")
+        self._split.bind("<Double-Button-1>", self._sash_reset, add="+")
 
     # ── the split ────────────────────────────────────────────────────
+    def _queue_fit(self):
+        """Coalesce: a window drag delivers a burst of <Configure> events."""
+        if self._fit_job is None:
+            self._fit_job = self.after(15, self._fit_split)
+
+    def _fit_split(self):
+        """Put the divider where it belongs for the height the tab has NOW.
+
+        tk.PanedWindow only ever moves the divider when the user does. Left
+        alone, the summary kept its full height however small the window got,
+        and the table — the reason to be on this tab — was squeezed to its
+        minimum and then pushed off the bottom edge. So the divider is placed
+        on every resize: the summary gets its natural height while there is
+        room, the table always keeps a share, and what the summary cannot show
+        it scrolls."""
+        self._fit_job = None
+        try:
+            total = self._split.winfo_height()
+            if total <= 1:
+                return
+            if self._expanded:
+                want, floor = self._collapsed_y(), self._SITES_MIN
+            elif self._user_y is not None:
+                want, floor = self._user_y, self._SITES_MIN
+            else:
+                want = self._top.content_height()
+                # Enough for a handful of rows, but never more than its share:
+                # at the minimum window size both halves have to give.
+                floor = max(self._SITES_MIN,
+                            min(int(total * self._SITES_SHARE),
+                                self._sites.useful_height() + 12))
+            want = max(min(self._TOP_MIN, total // 2), min(want, total - floor))
+            if abs(self._split.sash_coord(0)[1] - want) > 1:
+                self._split.sash_place(0, 0, want)
+        except tk.TclError:
+            pass
+
+    def _sash_released(self, _event=None):
+        """Remember a divider the user dragged, so resizing the window does not
+        undo their choice. Double-click the divider to hand it back."""
+        try:
+            y = self._split.sash_coord(0)[1]
+        except tk.TclError:
+            return
+        if self._expanded:
+            return
+        natural = self._top.content_height()
+        self._user_y = None if abs(y - natural) <= 4 else y
+
+    def _sash_reset(self, _event=None):
+        self._user_y = None
+        self._queue_fit()
+
     def toggle_expand(self):
         """Give the table the whole tab, and put it back. Dragging the divider
         is the fine control; this is the one click that covers the usual case."""
-        try:
-            if self._expanded:
-                self._split.sash_place(0, 0, self._restore_y
-                                       or self._top.winfo_reqheight())
-            else:
-                self._restore_y = self._split.sash_coord(0)[1]
-                self._split.sash_place(0, 0, self._collapsed_y())
-        except tk.TclError:
-            return
         self._expanded = not self._expanded
         self._sites.set_expanded(self._expanded)
+        self._fit_split()
 
     def _collapsed_y(self) -> int:
         """Where the divider sits when expanded: just below the hero card, so
@@ -1116,8 +1472,7 @@ class ScanPanel(ctk.CTkFrame):
         if self._expanded:
             # The hero just changed height; follow it, or the button the user
             # is being asked to press ends up clipped by the divider.
-            self.after(20, lambda: self._split.sash_place(
-                0, 0, self._collapsed_y()))
+            self.after(20, self._queue_fit)
 
     def update_view(self, overall, statuses, stats, flags):
         state, headline = overall
@@ -1206,7 +1561,7 @@ class ScanPanel(ctk.CTkFrame):
         for row in self._rows:
             row.repaint_theme()
         self._split.configure(bg=cc("bg"))
-        self._top.configure(bg=cc("bg"))
+        self._top.repaint_theme()
         self._bottom.configure(bg=cc("bg"))
         self._sites.repaint_theme()
 
@@ -1251,9 +1606,13 @@ class SettingsPanel(ctk.CTkScrollableFrame):
         return body
 
     def _lbl(self, parent, text: str):
-        ctk.CTkLabel(parent, text=text.upper(),
-                     font=ctk.CTkFont("Segoe UI", 9, weight="bold"),
-                     text_color=THEME["muted"]).pack(anchor="w", pady=(10, 3))
+        lbl = ctk.CTkLabel(parent, text=text.upper(), justify="left", anchor="w",
+                           font=ctk.CTkFont("Segoe UI", 9, weight="bold"),
+                           text_color=THEME["muted"])
+        lbl.pack(anchor="w", pady=(10, 3))
+        # Some of these captions are a full sentence; unwrapped, the end of it
+        # was cut off at any window narrower than the sentence.
+        _wrap_to(lbl, parent)
 
     def _entry(self, parent, key: str, show: str = "", placeholder: str = ""):
         var = tk.StringVar()
@@ -1305,6 +1664,7 @@ class SettingsPanel(ctk.CTkScrollableFrame):
             s2, text="", justify="left", wraplength=260, anchor="w",
             font=ctk.CTkFont("Segoe UI", 10), text_color=THEME["yellow"])
         self._auth_warn_lbl.pack(anchor="w", pady=(6, 0))
+        _wrap_to(self._auth_warn_lbl, s2)
         for k in ("_auth_display", "username", "password"):
             self._vars[k].trace_add("write", lambda *_: self._refresh_auth_warning())
         self._refresh_auth_warning()
@@ -1349,6 +1709,7 @@ class SettingsPanel(ctk.CTkScrollableFrame):
             s3b, text="", justify="left", wraplength=260, anchor="w",
             font=ctk.CTkFont("Segoe UI", 10), text_color=THEME["muted"])
         self._ca_status_lbl.pack(anchor="w", pady=(6, 0))
+        _wrap_to(self._ca_status_lbl, s3b)
         cert_var.trace_add("write", lambda *_: self._refresh_ca_status())
         self._refresh_ca_status()
 
@@ -1388,6 +1749,7 @@ class SettingsPanel(ctk.CTkScrollableFrame):
             s3c, text="", justify="left", wraplength=260, anchor="w",
             font=ctk.CTkFont("Segoe UI", 10), text_color=THEME["yellow"])
         self._rep_status_lbl.pack(anchor="w", pady=(6, 0))
+        _wrap_to(self._rep_status_lbl, s3c)
         for k in ("rep_scan", "rep_feeds", "rep_gsb_key", "rep_vt_key",
                   "rep_block"):
             self._vars[k].trace_add("write",
@@ -1681,6 +2043,8 @@ class ProxyForceApp(ctk.CTk):
                                  min(760, int(self.winfo_screenheight() * 0.86))))
         self.minsize(780, 520)
         self.configure(fg_color=THEME["bg"])
+        self._pf_size = None        # last trustworthy logical size, see below
+        self.bind("<Configure>", self._remember_size, add="+")
         self._set_window_icon()
         # Re-apply shortly after startup — CustomTkinter can reset the icon while
         # it finishes building the window. (A blanket <Map> rebind was tried here
@@ -1743,6 +2107,12 @@ class ProxyForceApp(ctk.CTk):
             self._setup_tray()
         self._start_status_animation()
 
+        # Task Scheduler stops a task after 72 hours unless told otherwise, and
+        # the autostart task older builds registered was never told: ProxyForce
+        # vanished three days after every logon. Repair it here, off the UI
+        # thread, so the fix reaches a task this build did not create.
+        threading.Thread(target=self._repair_autostart_task, daemon=True).start()
+
         # Auto-update: nightly background check timer + reconnect after an update swap.
         threading.Thread(target=self._update_timer_loop, daemon=True).start()
         self.after(1200, self._maybe_resume_after_update)
@@ -1753,6 +2123,92 @@ class ProxyForceApp(ctk.CTk):
 
         if start_minimized:
             self.withdraw()
+
+    # ── Display changes ───────────────────────────────────────────────────────
+    # A KVM switch (or a dock, or RDP) makes Windows drop the monitor and bring
+    # it back, usually passing through a display with a different scale. Two
+    # things then went wrong. CustomTkinter keeps the window size in "logical"
+    # units by dividing the pixel size by the scale it BELIEVES is current —
+    # but Windows resizes the window for the new monitor a moment before
+    # CustomTkinter notices the scale changed, so that division used the old
+    # scale, the logical size came out too big, and re-applying it at the new
+    # scale grew the window by the scale factor on every switch until it filled
+    # the screen. So the size is recorded here, only while the believed scale
+    # and the monitor's real scale agree, and that is what a rescale restores.
+
+    def _remember_size(self, event=None):
+        if event is not None and event.widget is not self:
+            return
+        try:
+            if self.state() != "normal":
+                return
+            believed = self._get_window_scaling()
+            actual = ctk.ScalingTracker.get_window_dpi_scaling(self)
+            if abs(believed - actual) > 0.01:
+                return              # mid-switch: these are another scale's pixels
+            self._pf_size = (round(self.winfo_width() / believed),
+                             round(self.winfo_height() / believed))
+        except Exception:
+            pass
+
+    def _set_scaling(self, new_widget_scaling, new_window_scaling):
+        if self._pf_size:
+            self._current_width, self._current_height = self._pf_size
+        super()._set_scaling(new_widget_scaling, new_window_scaling)
+        # After CustomTkinter's own delayed min/max restore (1000 ms).
+        self.after(1300, self._fit_to_monitor)
+
+    def _fit_to_monitor(self):
+        """Shrink and move the window so all of it is on the monitor it is on.
+        The backstop for anything the above misses: a window larger than the
+        screen has its resize edges off-screen and cannot be fixed by hand."""
+        try:
+            if self.state() != "normal":
+                return
+            import ctypes
+            from ctypes import wintypes
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                            ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+            user32 = ctypes.windll.user32
+            user32.GetParent.restype = wintypes.HWND
+            user32.MonitorFromWindow.restype = wintypes.HANDLE
+            hwnd = user32.GetParent(wintypes.HWND(self.winfo_id())) or self.winfo_id()
+            mon = user32.MonitorFromWindow(wintypes.HWND(hwnd), 2)   # nearest
+            info = MONITORINFO()
+            info.cbSize = ctypes.sizeof(MONITORINFO)
+            if not user32.GetMonitorInfoW(wintypes.HANDLE(mon), ctypes.byref(info)):
+                return
+            outer = wintypes.RECT()
+            user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(outer))
+            work = info.rcWork
+            work_w, work_h = work.right - work.left, work.bottom - work.top
+            out_w, out_h = outer.right - outer.left, outer.bottom - outer.top
+            if (out_w <= work_w and out_h <= work_h
+                    and outer.left >= work.left - 8 and outer.top >= work.top
+                    and outer.right <= work.right + 8
+                    and outer.bottom <= work.bottom + 8):
+                return                                  # already fully visible
+            # Title bar and borders are part of the outer size but not of the
+            # size Tk is asked for.
+            frame_w = out_w - self.winfo_width()
+            frame_h = out_h - self.winfo_height()
+            scale = self._get_window_scaling()
+            new_w = min(out_w, work_w) - frame_w
+            new_h = min(out_h, work_h) - frame_h
+            x = max(work.left, min(outer.left, work.right - min(out_w, work_w)))
+            y = max(work.top, min(outer.top, work.bottom - min(out_h, work_h)))
+            self.geometry("%dx%d+%d+%d" % (int(new_w / scale), int(new_h / scale),
+                                           x, y))
+        except Exception:
+            pass
+
+    def report_callback_exception(self, exc, val, tb):
+        """A windowed build has no console: without this an error inside any
+        Tk callback is printed to nowhere and the feature just stops working."""
+        _LOG.error("Unhandled error in a UI callback", exc_info=(exc, val, tb))
 
     # ── Icon helpers ──────────────────────────────────────────────────────────
 
@@ -2125,8 +2581,12 @@ class ProxyForceApp(ctk.CTk):
     # ── Log page ──────────────────────────────────────────────────────────────
 
     def _build_log(self, parent):
+        # What failed, above the raw log it is distilled from. Built after the
+        # Scanning tab, whose SitesPanel defines the table style this reuses.
+        self._failures = FailuresPanel(parent)
+        self._failures.pack(fill="x", padx=20, pady=(16, 0))
         self._full_log = LogPanel(parent, title="SING-BOX LOG")
-        self._full_log.pack(fill="both", expand=True, padx=20, pady=16)
+        self._full_log.pack(fill="both", expand=True, padx=20, pady=(10, 16))
 
     # ── Config ────────────────────────────────────────────────────────────────
 
@@ -2211,6 +2671,8 @@ class ProxyForceApp(ctk.CTk):
         for host in sorted(now_allow - prev_allow):
             self._scanner.set_override(host, True)
             self._log(f"{host} will not be blocked or scanned.", "info")
+        if prev_allow != now_allow:
+            self._push_block_rules(vals)
 
         # Apply changes live: if a proxy-affecting field changed while the engine is
         # running, restart it so sing-box re-renders config.json with the new rules
@@ -2227,11 +2689,10 @@ class ProxyForceApp(ctk.CTk):
     # update_*) are intentionally excluded so they never cause a disconnect.
     _PROXY_FIELDS = ("host", "port", "auth_type", "username", "password",
                      "exclude_private", "exclude_loopback", "bypass_list",
-                     "log_level", "ca_inject", "ca_cert_path",
-                     # Clearing a verdict here drops a reject rule the running
-                     # engine has already loaded; without a restart the site
-                     # stays blocked and the override looks broken.
-                     "rep_allowlist")
+                     "log_level", "ca_inject", "ca_cert_path")
+    # rep_allowlist / rep_blocklist are deliberately NOT here: the engine reloads
+    # its block rule-set from disk on change (see _push_block_rules), so an
+    # override takes effect without the outage a restart costs.
 
     def _proxy_settings_changed(self, vals: dict) -> bool:
         """True if any proxy-affecting field in `vals` differs from the config the
@@ -2571,6 +3032,18 @@ class ProxyForceApp(ctk.CTk):
         except Exception:
             pass
 
+    def _repair_autostart_task(self):
+        try:
+            if harden_autostart_task():
+                _LOG.info("Autostart task repaired: removed Task Scheduler's "
+                          "72-hour run limit and on-battery stop (the cause of "
+                          "ProxyForce closing by itself after three days).")
+                self._queue.put(("log", "Autostart task repaired — Windows was "
+                                 "set to stop ProxyForce after 72 hours; that "
+                                 "limit is now removed.", "success"))
+        except Exception:
+            pass
+
     def _auto_start_if_configured(self):
         """Auto-connect on launch when a proxy host is configured. The 'stopped'
         guard means this no-ops when _maybe_resume_after_update already started the
@@ -2691,6 +3164,7 @@ class ProxyForceApp(ctk.CTk):
             card.repaint_theme()
         # Log panels, sites table and the scanning view
         self._full_log.repaint_theme()
+        self._failures.repaint_theme()
         self._conn_feed.repaint_theme()
         self._scan_panel.repaint_theme()
         # Settings bypass text
@@ -2704,7 +3178,11 @@ class ProxyForceApp(ctk.CTk):
         try:
             img  = self._make_tray_image()
             menu = pystray.Menu(
-                pystray.MenuItem("Show ProxyForce", self._tray_show, default=True),
+                # Through the queue like every other tray action: pystray calls
+                # back on ITS thread, and Tk must only be touched from its own.
+                pystray.MenuItem("Show ProxyForce",
+                                 lambda icon=None, item=None:
+                                 self._queue.put(("show",)), default=True),
                 pystray.MenuItem("Start Proxy",     self._tray_start),
                 pystray.MenuItem("Stop Proxy",      self._tray_stop),
                 pystray.Menu.SEPARATOR,
@@ -2722,6 +3200,8 @@ class ProxyForceApp(ctk.CTk):
         self.deiconify()
         self.lift()
         self.focus_force()
+        # The displays may have changed while the window was in the tray.
+        self.after(300, self._fit_to_monitor)
         # One-shot icon reapply for the restore-from-tray case (CustomTkinter's
         # own build-time icon reset doesn't recur here, but this covers it if
         # ever needed) -- bounded to exactly one call per restore, unlike the
@@ -2747,6 +3227,7 @@ class ProxyForceApp(ctk.CTk):
 
     def _do_quit(self):
         self._running = False
+        _LOG.info("ProxyForce quitting (user request or update).")
         if _HAS_TRAY and hasattr(self, "_tray") and self._tray:
             try:
                 self._tray.stop()
@@ -2780,10 +3261,27 @@ class ProxyForceApp(ctk.CTk):
                 if size > self._sb_log_pos:
                     with open(SINGBOX_LOG, "rb") as f:
                         f.seek(self._sb_log_pos)
-                        chunk = f.read(8192)  # 8 KB cap per poll
+                        # Was 8 KB per poll: a busy engine writes more than
+                        # that in two seconds, so the reader fell behind and
+                        # never caught up. Everything new is read now; only
+                        # the display below is capped.
+                        chunk = f.read(_SB_LOG_READ_MAX)
                         self._sb_log_pos = f.tell()
-                    for line in chunk.decode("utf-8", errors="replace").splitlines()[-50:]:
-                        line = _ANSI_RE.sub("", line).strip()
+                    lines = [_ANSI_RE.sub("", ln).strip() for ln in
+                             chunk.decode("utf-8", errors="replace").splitlines()]
+                    # Every line is checked for a failed connection — the tail
+                    # shown in the log box is 50 lines, and a failure must not
+                    # be missed for having scrolled past it.
+                    for line in lines:
+                        hit = self._failures.feed(line) if line else None
+                        if hit and hit[1]:
+                            failure = hit[0]
+                            if not failure.lan:
+                                _LOG.warning("not forwarded: %s via %s — %s",
+                                             failure.dest, failure.route,
+                                             failure.reason)
+                    self._failures.refresh()
+                    for line in lines[-50:]:
                         if not line:
                             continue
                         low = line.lower()
@@ -2858,20 +3356,7 @@ class ProxyForceApp(ctk.CTk):
                       "warning")
             return
 
-        # 1. Close what is already open. The reject rule below only applies from
-        #    the next engine start, so without this the flagged host stays
-        #    connected until the user restarts.
-        engine = self._engine
-        if engine is not None:
-            try:
-                closed = engine.close_connections_to(record.host)
-                if closed:
-                    self._log(f"Closed {closed} live connection(s) to "
-                              f"{record.host}.", "warning")
-            except Exception:
-                pass
-
-        # 2. Persist it, so the reject rule is rendered from the next start.
+        # 1. Persist it, so the block survives a restart.
         blocklist = list(cfg.get("rep_blocklist") or [])
         if record.host not in blocklist:
             blocklist.append(record.host)
@@ -2881,7 +3366,49 @@ class ProxyForceApp(ctk.CTk):
             else:
                 self._log("Could not save the block list.", "error")
                 return
-        self._stage_rule_change()
+
+        # 2. Enforce it now. The engine reloads its block rule-set from disk, so
+        #    this needs no restart and nobody has to press anything.
+        live = self._push_block_rules(cfg)
+        if live:
+            self._log(f"{record.host} is now blocked.", "warning")
+        elif live is False:
+            # The rule file could not be written: fall back to the restart
+            # path, which re-renders everything from the saved config.
+            self._stage_rule_change()
+
+        # 3. Close what is already open — the rule only stops NEW connections.
+        #    Again a moment later, for anything that slipped in while the
+        #    engine was picking the rule up.
+        self._close_connections(record.host)
+        self.after(1500, lambda h=record.host: self._close_connections(h, quiet=True))
+
+    def _close_connections(self, host, quiet=False):
+        engine = self._engine
+        if engine is None:
+            return
+        try:
+            closed = engine.close_connections_to(host)
+            if closed and not quiet:
+                self._log(f"Closed {closed} live connection(s) to {host}.",
+                          "warning")
+        except Exception:
+            pass
+
+    def _push_block_rules(self, cfg):
+        """Hand the saved block/override lists to the running engine, which
+        applies them without a restart. True = live now; False = the engine is
+        running but could not take them; None = no engine running (the lists
+        are read from the saved config at the next start, nothing to do)."""
+        engine = self._engine
+        if engine is None or self._last_state not in ("running", "waiting",
+                                                      "starting"):
+            return None
+        try:
+            return bool(engine.update_blocklist(cfg.get("rep_blocklist"),
+                                                cfg.get("rep_allowlist")))
+        except Exception:
+            return False
 
     def _override_site(self, host, allowed=True):
         """Clear a wrong verdict, or put a cleared host back under the scanner.
@@ -2934,7 +3461,10 @@ class ProxyForceApp(ctk.CTk):
             self._log(f"{entry} cleared — it will not be blocked or scanned "
                       f"again. Delete it from Settings → Site Scanning to undo.",
                       "success")
-            if unblocked:
+            live = self._push_block_rules(cfg)
+            if unblocked and live:
+                self._log(f"Access to {entry} is restored.", "success")
+            elif unblocked and live is False:
                 self._stage_rule_change()
                 self._log("The engine is still running the old reject rule — "
                           "press APPLY RULE CHANGES to restore access.",
@@ -2951,9 +3481,11 @@ class ProxyForceApp(ctk.CTk):
     def _apply_blocks(self):
         """Restart the engine so pending reject rules take effect.
 
-        Deliberately a button rather than automatic: a restart tears down the TUN
-        and kills every open TCP connection, which is a 10-40s outage. That is
-        the user's call to make, not a side effect of a background scan."""
+        The fallback only. Blocks and overrides normally go live on their own
+        (_push_block_rules); a change is staged behind this button only when
+        the engine could not take it. A restart tears down the TUN and kills
+        every open TCP connection — a 10-40s outage — so that stays the user's
+        call rather than a side effect of a background scan."""
         if self._pending_rules <= 0:
             return
         if self._last_state not in ("running", "waiting", "starting"):
@@ -2989,70 +3521,86 @@ class ProxyForceApp(ctk.CTk):
             self.after(1000, self._refresh_scan_view)
 
     def _poll_queue(self):
-        try:
-            while True:
+        # Bounded per pass, and one bad item must not end the loop: this is the
+        # only path from every worker thread to the window, and an exception
+        # escaping here used to stop it being rescheduled — the app stayed up
+        # but never updated again.
+        for _ in range(500):
+            try:
                 item = self._queue.get_nowait()
-                tag  = item[0]
-                if tag == "log":
-                    self._log(item[1], item[2] if len(item) > 2 else "info")
-                elif tag == "state":
-                    self._apply_state(item[1])
-                elif tag == "stats":
-                    self._update_stats(item[1])
-                elif tag == "conn":
-                    self._on_conn(item[1], item[2], item[3])
-                elif tag == "site":
-                    self._on_site_update(item[1])
-                elif tag == "tray_start":
-                    self._tray_show()
-                    self._start_engine()
-                elif tag == "tray_stop":
-                    self._stop_engine()
-                elif tag == "upd_status":
-                    self._settings_panel.set_update_status(
-                        item[1], item[2] if len(item) > 2 else None)
-                elif tag == "upd_progress":
-                    self._settings_panel.set_update_progress(item[1])
-                elif tag == "upd_error":
-                    self._settings_panel.set_update_progress(None)
-                    self._settings_panel.set_update_status(item[1])
-                    self._log(item[1], "error")
-                elif tag == "upd_ready":
-                    rtag, rver, rmanual = item[1], item[2], item[3]
-                    self._settings_panel.set_update_progress(None)
-                    self._settings_panel.set_update_status(
-                        f"v{rver} ready to install", THEME["accent"])
-                    self._log(f"Update {rver} downloaded and verified.", "success")
-                    if rmanual:
-                        self._prompt_install(rtag, rver)
-                    else:
-                        self._notify_tray("ProxyForce update ready",
-                                          f"v{rver} is ready — open ProxyForce to install.")
-                elif tag == "upd_done":
-                    self._updates_busy = False
-                    self._btn_check_updates.configure(state="normal")
-                elif tag == "upd_check":
-                    self._check_for_updates(manual=item[1])
-                elif tag == "upd_apply":
-                    self._apply_staged()
-                elif tag == "upd_do_apply":
-                    staged, install_dir = item[1], item[2]
-                    self._log("Installing update — ProxyForce will restart…", "info")
-                    try:
-                        updater.begin_apply(staged, install_dir, os.getpid())
-                    except Exception as e:
-                        self._log(f"Could not launch the updater: {e}", "error")
-                        self._settings_panel.set_update_status("Update failed to launch")
-                    else:
-                        self._do_quit()
-                        return
-                elif tag == "quit":
-                    self._do_quit()
+            except queue.Empty:
+                break
+            try:
+                if self._handle_queue_item(item):
                     return
-        except queue.Empty:
-            pass
+            except Exception:
+                _LOG.exception("queue item %r failed", item[:1])
         if self._running:
             self.after(100, self._poll_queue)  # was 50ms
+
+    def _handle_queue_item(self, item) -> bool:
+        """Apply one worker-thread message on the Tk thread. Returns True when
+        the app is quitting and polling must stop."""
+        tag  = item[0]
+        if tag == "log":
+            self._log(item[1], item[2] if len(item) > 2 else "info")
+        elif tag == "state":
+            self._apply_state(item[1])
+        elif tag == "stats":
+            self._update_stats(item[1])
+        elif tag == "conn":
+            self._on_conn(item[1], item[2], item[3])
+        elif tag == "site":
+            self._on_site_update(item[1])
+        elif tag == "show":
+            self._tray_show()
+        elif tag == "tray_start":
+            self._tray_show()
+            self._start_engine()
+        elif tag == "tray_stop":
+            self._stop_engine()
+        elif tag == "upd_status":
+            self._settings_panel.set_update_status(
+                item[1], item[2] if len(item) > 2 else None)
+        elif tag == "upd_progress":
+            self._settings_panel.set_update_progress(item[1])
+        elif tag == "upd_error":
+            self._settings_panel.set_update_progress(None)
+            self._settings_panel.set_update_status(item[1])
+            self._log(item[1], "error")
+        elif tag == "upd_ready":
+            rtag, rver, rmanual = item[1], item[2], item[3]
+            self._settings_panel.set_update_progress(None)
+            self._settings_panel.set_update_status(
+                f"v{rver} ready to install", THEME["accent"])
+            self._log(f"Update {rver} downloaded and verified.", "success")
+            if rmanual:
+                self._prompt_install(rtag, rver)
+            else:
+                self._notify_tray("ProxyForce update ready",
+                                  f"v{rver} is ready — open ProxyForce to install.")
+        elif tag == "upd_done":
+            self._updates_busy = False
+            self._btn_check_updates.configure(state="normal")
+        elif tag == "upd_check":
+            self._check_for_updates(manual=item[1])
+        elif tag == "upd_apply":
+            self._apply_staged()
+        elif tag == "upd_do_apply":
+            staged, install_dir = item[1], item[2]
+            self._log("Installing update — ProxyForce will restart…", "info")
+            try:
+                updater.begin_apply(staged, install_dir, os.getpid())
+            except Exception as e:
+                self._log(f"Could not launch the updater: {e}", "error")
+                self._settings_panel.set_update_status("Update failed to launch")
+            else:
+                self._do_quit()
+                return True
+        elif tag == "quit":
+            self._do_quit()
+            return True
+        return False
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────

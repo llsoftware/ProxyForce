@@ -21,6 +21,7 @@ quietly dropped or mis-ordered.
 Run:  python tests/test_config_render.py
 """
 
+import json
 import os
 import sys
 import unittest
@@ -154,9 +155,10 @@ class IPv6LeakGuardTests(unittest.TestCase):
         rules = _rules(bypass_list=["intranet.local"])
         self.assertFalse(any("domain_suffix" in r for r in rules),
                           "no dns.rules entry may key off bypass domains")
-        self.assertEqual(len(rules), 3,
-                          "exactly the AAAA-NODATA, NCSI predefined-answer, and "
-                          "A-fakeip rules, regardless of the bypass list")
+        self.assertEqual(len(rules), 4,
+                          "exactly the AAAA-NODATA, NCSI predefined-answer, "
+                          "block rule-set and A-fakeip rules, regardless of the "
+                          "bypass list")
 
 
 class NcsiFixTests(unittest.TestCase):
@@ -404,46 +406,69 @@ class NoProxyBypassConsistencyTests(unittest.TestCase):
         self.assertNotIn("10.55.0.0/16", c._build_no_proxy())
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
 
 def _rendered(**kwargs):
     cfg = ProxyConfig(host="203.0.113.10", port=800, **kwargs)
     return SingBoxController(cfg)._render_config(12345)
 
 
+def _blocked(**kwargs):
+    """The domains the engine will reject: the content of the rule-set file."""
+    cfg = ProxyConfig(host="203.0.113.10", port=800, **kwargs)
+    rules = SingBoxController(cfg)._blocklist_ruleset()["rules"]
+    return rules[0]["domain_suffix"] if rules else []
+
+
+def _is_block_rule(rule):
+    return rule.get("rule_set") == "pf-blocklist"
+
+
 class ReputationBlocklistTests(unittest.TestCase):
-    """Hosts flagged by core/reputation are enforced in the RENDERED config, so
-    they survive a restart and apply to TUN-captured traffic that no Python code
-    ever sees. Two layers: an NXDOMAIN DNS rule so the name does not resolve, and
-    a route `reject` rule that is the actual enforcement."""
+    """Hosts flagged by core/reputation are enforced by sing-box itself, so they
+    apply to TUN-captured traffic that no Python code ever sees. Two layers: an
+    NXDOMAIN DNS rule so the name does not resolve, and a route `reject` rule
+    that is the actual enforcement.
 
-    def test_empty_blocklist_adds_no_rules(self):
+    The hosts live in a local rule-set FILE, not inline in config.json: sing-box
+    reloads that file when it changes, so a block (or an override) takes effect
+    without an engine restart. The rules that reference the rule-set are
+    therefore rendered always — even with nothing blocked — so the first
+    detection is live too."""
+
+    def test_rule_set_is_declared_as_a_local_source_file(self):
+        sets = _rendered()["route"]["rule_set"]
+        self.assertEqual(len(sets), 1)
+        self.assertEqual(sets[0]["tag"], "pf-blocklist")
+        self.assertEqual(sets[0]["type"], "local")
+        self.assertEqual(sets[0]["format"], "source")
+        self.assertTrue(sets[0]["path"].endswith("blocklist.json"))
+
+    def test_block_rules_are_rendered_even_with_nothing_blocked(self):
         cfg = _rendered()
-        self.assertFalse([r for r in cfg["route"]["rules"]
-                          if r.get("action") == "reject" and "domain_suffix" in r])
-        self.assertFalse([r for r in cfg["dns"]["rules"]
-                          if r.get("rcode") == "NXDOMAIN"])
+        route = [r for r in cfg["route"]["rules"] if _is_block_rule(r)]
+        dns = [r for r in cfg["dns"]["rules"] if _is_block_rule(r)]
+        self.assertEqual([r["action"] for r in route], ["reject"])
+        self.assertEqual([r.get("rcode") for r in dns], ["NXDOMAIN"])
 
-    def test_blocklist_emits_reject_route_rule(self):
-        rules = _rendered(rep_blocklist=["evil.example"])["route"]["rules"]
-        match = [r for r in rules
-                 if r.get("action") == "reject" and "domain_suffix" in r]
-        self.assertEqual(len(match), 1)
-        self.assertEqual(match[0]["domain_suffix"], ["evil.example"])
+    def test_config_is_identical_whatever_is_blocked(self):
+        """The whole point: a new block must not need a new config.json (and
+        the restart that loading one costs)."""
+        self.assertEqual(_rendered(), _rendered(rep_blocklist=["evil.example"]))
 
-    def test_blocklist_emits_nxdomain_dns_rule(self):
-        rules = _rendered(rep_blocklist=["evil.example"])["dns"]["rules"]
-        match = [r for r in rules if r.get("rcode") == "NXDOMAIN"]
-        self.assertEqual(len(match), 1)
-        self.assertEqual(match[0]["domain_suffix"], ["evil.example"])
+    def test_empty_blocklist_is_an_empty_rule_set(self):
+        cfg = ProxyConfig(host="203.0.113.10", port=800)
+        self.assertEqual(SingBoxController(cfg)._blocklist_ruleset(),
+                         {"version": 3, "rules": []})
+
+    def test_blocklist_lands_in_the_rule_set(self):
+        self.assertEqual(_blocked(rep_blocklist=["evil.example"]),
+                         ["evil.example"])
 
     def test_nxdomain_rule_precedes_the_catch_all_fakeip_rule(self):
         """The blanket A -> fakeip rule matches everything, so a block placed
         after it would never be reached."""
         rules = _rendered(rep_blocklist=["evil.example"])["dns"]["rules"]
-        block = next(i for i, r in enumerate(rules) if r.get("rcode") == "NXDOMAIN")
+        block = next(i for i, r in enumerate(rules) if _is_block_rule(r))
         fakeip = next(i for i, r in enumerate(rules)
                       if r.get("server") == "fakeip")
         self.assertLess(block, fakeip)
@@ -453,8 +478,7 @@ class ReputationBlocklistTests(unittest.TestCase):
         the bypass list, or by landing in a private range."""
         rules = _rendered(rep_blocklist=["evil.example"],
                           bypass_list=["evil.example"])["route"]["rules"]
-        reject = next(i for i, r in enumerate(rules)
-                      if r.get("action") == "reject" and "domain_suffix" in r)
+        reject = next(i for i, r in enumerate(rules) if _is_block_rule(r))
         directs = [i for i, r in enumerate(rules)
                    if r.get("outbound") == "direct"]
         self.assertTrue(directs)
@@ -462,48 +486,106 @@ class ReputationBlocklistTests(unittest.TestCase):
 
     def test_reject_rule_precedes_the_port_80_override(self):
         rules = _rendered(rep_blocklist=["evil.example"])["route"]["rules"]
-        reject = next(i for i, r in enumerate(rules)
-                      if r.get("action") == "reject" and "domain_suffix" in r)
+        reject = next(i for i, r in enumerate(rules) if _is_block_rule(r))
         port80 = next(i for i, r in enumerate(rules)
                       if r.get("port") == 80 and "override_port" in r)
         self.assertLess(reject, port80)
 
     def test_allowlisted_host_is_not_blocked(self):
         """A user who clears a false positive must not keep being blocked."""
-        cfg = _rendered(rep_blocklist=["ok.example", "evil.example"],
-                        rep_allowlist=["ok.example"])
-        match = [r for r in cfg["route"]["rules"]
-                 if r.get("action") == "reject" and "domain_suffix" in r]
-        self.assertEqual(match[0]["domain_suffix"], ["evil.example"])
+        self.assertEqual(_blocked(rep_blocklist=["ok.example", "evil.example"],
+                                  rep_allowlist=["ok.example"]),
+                         ["evil.example"])
 
     def test_allowlisting_a_domain_unblocks_its_subdomains(self):
         """The block reaches subdomains, so the override has to: clearing
         "example.com" and staying blocked on "www.example.com" would look to the
         user exactly like the override not working."""
-        cfg = _rendered(rep_blocklist=["www.ok.example", "evil.example"],
-                        rep_allowlist=["ok.example"])
-        match = [r for r in cfg["route"]["rules"]
-                 if r.get("action") == "reject" and "domain_suffix" in r]
-        self.assertEqual(match[0]["domain_suffix"], ["evil.example"])
+        self.assertEqual(_blocked(rep_blocklist=["www.ok.example", "evil.example"],
+                                  rep_allowlist=["ok.example"]),
+                         ["evil.example"])
 
     def test_allowlisting_does_not_unblock_a_lookalike_domain(self):
-        cfg = _rendered(rep_blocklist=["notok.example"],
-                        rep_allowlist=["ok.example"])
-        match = [r for r in cfg["route"]["rules"]
-                 if r.get("action") == "reject" and "domain_suffix" in r]
-        self.assertEqual(match[0]["domain_suffix"], ["notok.example"])
+        self.assertEqual(_blocked(rep_blocklist=["notok.example"],
+                                  rep_allowlist=["ok.example"]),
+                         ["notok.example"])
 
     def test_entries_are_normalized_and_deduplicated(self):
-        cfg = _rendered(rep_blocklist=["https://Evil.Example:443/path",
-                                       "evil.example", "  "])
-        match = [r for r in cfg["route"]["rules"]
-                 if r.get("action") == "reject" and "domain_suffix" in r]
-        self.assertEqual(match[0]["domain_suffix"], ["evil.example"])
+        self.assertEqual(_blocked(rep_blocklist=["https://Evil.Example:443/path",
+                                                 "evil.example", "  "]),
+                         ["evil.example"])
 
     def test_blocklist_is_apex_inclusive(self):
         """domain_suffix without a leading dot matches the apex AND subdomains,
         which is what blocking a malicious domain has to mean."""
-        cfg = _rendered(rep_blocklist=["evil.example"])
-        match = [r for r in cfg["route"]["rules"]
-                 if r.get("action") == "reject" and "domain_suffix" in r]
-        self.assertFalse(match[0]["domain_suffix"][0].startswith("."))
+        self.assertFalse(_blocked(rep_blocklist=["evil.example"])[0].startswith("."))
+
+
+class LiveBlocklistTests(unittest.TestCase):
+    """update_blocklist() is what makes a detection block immediately: it
+    rewrites the rule-set file the running sing-box is watching."""
+
+    def setUp(self):
+        import tempfile
+        from core import singbox_controller as sc
+        self._sc = sc
+        self._dir = tempfile.mkdtemp(prefix="pf_rs_")
+        self._orig = sc._singbox_dir
+        sc._singbox_dir = lambda: self._dir
+        self.path = os.path.join(self._dir, "blocklist.json")
+
+    def tearDown(self):
+        import shutil
+        self._sc._singbox_dir = self._orig
+        shutil.rmtree(self._dir, ignore_errors=True)
+
+    def _read(self):
+        with open(self.path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def _ctl(self, **kw):
+        return SingBoxController(ProxyConfig(host="203.0.113.10", port=800, **kw))
+
+    def test_start_writes_the_rule_set_before_the_config(self):
+        """sing-box refuses to start on a config naming a rule-set file that
+        does not exist."""
+        ctl = self._ctl(rep_blocklist=["evil.example"])
+        cfg_path = ctl._write_config(12345)
+        self.assertTrue(os.path.exists(self.path))
+        with open(cfg_path, encoding="utf-8") as f:
+            declared = json.load(f)["route"]["rule_set"][0]["path"]
+        self.assertEqual(os.path.normcase(declared), os.path.normcase(self.path))
+        self.assertEqual(self._read()["rules"][0]["domain_suffix"], ["evil.example"])
+
+    def test_update_rewrites_the_file(self):
+        ctl = self._ctl()
+        ctl._write_blocklist_ruleset()
+        self.assertEqual(self._read()["rules"], [])
+        self.assertTrue(ctl.update_blocklist(["evil.example"]))
+        self.assertEqual(self._read()["rules"][0]["domain_suffix"], ["evil.example"])
+
+    def test_update_applies_a_new_override(self):
+        ctl = self._ctl(rep_blocklist=["ok.example", "evil.example"])
+        self.assertTrue(ctl.update_blocklist(["ok.example", "evil.example"],
+                                             ["ok.example"]))
+        self.assertEqual(self._read()["rules"][0]["domain_suffix"], ["evil.example"])
+
+    def test_clearing_the_last_block_leaves_a_valid_empty_rule_set(self):
+        ctl = self._ctl(rep_blocklist=["evil.example"])
+        self.assertTrue(ctl.update_blocklist([]))
+        self.assertEqual(self._read(), {"version": 3, "rules": []})
+
+    def test_no_temp_file_is_left_behind(self):
+        ctl = self._ctl()
+        ctl.update_blocklist(["evil.example"])
+        self.assertEqual(os.listdir(self._dir), ["blocklist.json"])
+
+    def test_unwritable_location_reports_failure_instead_of_raising(self):
+        ctl = self._ctl()
+        self._sc._singbox_dir = lambda: os.path.join(self.path, "nope")  # under a file
+        open(self.path, "w").close()
+        self.assertFalse(ctl.update_blocklist(["evil.example"]))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

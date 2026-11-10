@@ -17,7 +17,9 @@ machine-wide visibility).
 import json
 import os
 import base64
+import re
 import subprocess
+import tempfile
 import winreg
 
 REG_ROOT = winreg.HKEY_LOCAL_MACHINE
@@ -366,6 +368,96 @@ def _delete_autostart_task():
         pass
 
 
+# What `schtasks /Create` leaves in a task that it has no switch to change, and
+# what each has to be for a program meant to run until the user quits it:
+#
+#   ExecutionTimeLimit  PT72H -> PT0S   Task Scheduler KILLS a task still running
+#       after three days. For ProxyForce that was a silent death exactly 72 hours
+#       after every logon — no error, nothing in the log, no Windows crash report,
+#       just the window and the tray icon gone (diagnosed 2026-11-10: started by
+#       the task 11-07 09:42:17, last log line 11-10 09:42:13, task result
+#       0x41306 "terminated"). PT0S means no limit.
+#   StopIfGoingOnBatteries / DisallowStartIfOnBatteries  true -> false   the same
+#       kill, and a refusal to start at all, on a laptop that is not plugged in.
+_TASK_SETTING_FIXES = (
+    ("ExecutionTimeLimit", "PT0S"),
+    ("StopIfGoingOnBatteries", "false"),
+    ("DisallowStartIfOnBatteries", "false"),
+)
+
+
+def _harden_task_xml(xml: str):
+    """Return (xml, changed) with the settings above forced to the values a
+    long-running tray app needs. A setting that is absent is inserted: Task
+    Scheduler omits elements that are at their default, and the default for the
+    time limit is the three-day kill."""
+    changed = False
+    for name, want in _TASK_SETTING_FIXES:
+        pat = re.compile(r"(<%s>)([^<]*)(</%s>)" % (name, name))
+        m = pat.search(xml)
+        if m:
+            if m.group(2).strip() != want:
+                xml = pat.sub(lambda mm: mm.group(1) + want + mm.group(3), xml, 1)
+                changed = True
+        elif "<Settings>" in xml:
+            xml = xml.replace("<Settings>",
+                              "<Settings>\n    <%s>%s</%s>" % (name, want, name), 1)
+            changed = True
+    return xml, changed
+
+
+def harden_autostart_task() -> bool:
+    """Lift the limits Task Scheduler puts on the autostart task by default.
+
+    Read the task back as XML, fix the settings, re-register it from the XML —
+    which keeps the trigger, the action and the run-as principal exactly as
+    schtasks made them. Returns True if the task was rewritten. Best-effort and
+    silent: no task, no rights, or an unparseable answer all mean "leave it".
+
+    Called after creating the task, and at every launch so that a task created
+    by an older version is repaired the first time the fixed build runs."""
+    tmp = None
+    try:
+        q = subprocess.run(["schtasks", "/Query", "/TN", _TASK_NAME, "/XML"],
+                           capture_output=True, creationflags=_NO_WINDOW,
+                           timeout=15)
+        if q is None or q.returncode != 0 or not q.stdout:
+            return False
+        raw = q.stdout
+        # schtasks prints the document in the console code page even though the
+        # XML declaration says UTF-16; decode leniently — only ASCII element
+        # names are touched, and the file written back is real UTF-16.
+        if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            xml = raw.decode("utf-16", errors="replace")
+        else:
+            try:
+                xml = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                xml = raw.decode("mbcs", errors="replace")
+        xml = xml.lstrip("\ufeff\r\n ")
+        if "<Task" not in xml or "<Settings>" not in xml:
+            return False
+        xml, changed = _harden_task_xml(xml)
+        if not changed:
+            return False
+        fd, tmp = tempfile.mkstemp(prefix="pf_task_", suffix=".xml")
+        with os.fdopen(fd, "w", encoding="utf-16", newline="") as f:
+            f.write(xml)
+        c = subprocess.run(["schtasks", "/Create", "/F", "/TN", _TASK_NAME,
+                            "/XML", tmp],
+                           capture_output=True, creationflags=_NO_WINDOW,
+                           timeout=15)
+        return c is not None and c.returncode == 0
+    except Exception:
+        return False
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 def save_autostart(enabled: bool, exe_path: str):
     """Register/unregister the logon-autostart Scheduled Task that launches the GUI.
 
@@ -382,5 +474,7 @@ def save_autostart(enabled: bool, exe_path: str):
                 capture_output=True, creationflags=_NO_WINDOW, timeout=15)
         except Exception:
             pass
+        # schtasks /Create has no switch for these; see _TASK_SETTING_FIXES.
+        harden_autostart_task()
     else:
         _delete_autostart_task()
