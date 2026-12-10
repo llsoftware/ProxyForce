@@ -146,6 +146,7 @@ No install wizard, no service to register. The folder can live anywhere.
 | Get more rows out of the site list | **Scanning tab → EXPAND**, or drag the divider |
 | Clear a site that was flagged wrongly | **Scanning tab → right-click the row → Allow** (takes effect immediately) |
 | See what failed to get through, and why | **Log tab → NOT FORWARDED** (also written to `proxyforce.log` as `not forwarded: …`) |
+| See every connection after the fact | `C:\ProgramData\ProxyForce\connections.log` (kept apart from `proxyforce.log`, which it used to fill within hours) |
 | Stop Windows closing ProxyForce 72 hours after logon | Run once in an **administrator PowerShell**: `$t = Get-ScheduledTask -TaskName ProxyForce; $t.Settings.ExecutionTimeLimit = 'PT0S'; $t.Settings.StopIfGoingOnBatteries = $false; $t.Settings.DisallowStartIfOnBatteries = $false; Set-ScheduledTask -InputObject $t` — ProxyForce reports the limit on the **Log** tab but does not change the task itself (doing so gets it flagged by Defender) |
 | Review or undo your overrides | **Settings tab → SITE SCANNING → Allowed sites** |
 | Read engine diagnostics | **Log tab** |
@@ -168,6 +169,44 @@ No install wizard, no service to register. The folder can live anywhere.
 > time, to pick up the value at all. If something else on the machine is already
 > using one of those ports, ProxyForce falls back to an ephemeral one for just that
 > slot (logged in the Log tab) and that one case still needs a reopen.
+
+---
+
+## Wi-Fi Hotspot
+
+Devices connected to this PC's **Windows mobile hotspot** are routed through
+ProxyForce too. Nothing has to be configured on the phone or tablet.
+
+Windows shares exactly **one** connection with a hotspot, chosen at the moment the
+hotspot is switched on: the one it believes is "the internet". If that is the
+physical network card rather than the ProxyForce adapter, hotspot devices are sent
+straight out of the card — past ProxyForce — and nothing loads for them. So, while
+connected, ProxyForce watches for a running hotspot and, if it is sharing any other
+connection, restarts it on the ProxyForce adapter (the devices drop off Wi-Fi for a
+few seconds and reconnect by themselves). The Log tab says when it does.
+
+Two options under **Settings → WI-FI HOTSPOT**:
+
+| Option | Default | What it does |
+|---|---|---|
+| Route Wi-Fi hotspot devices through ProxyForce | on | The behaviour above. Off = leave the hotspot exactly as Windows set it up. |
+| Turn the Windows mobile hotspot on when ProxyForce connects | off | Starts the hotspot for you, on the ProxyForce adapter. Also the way round the Settings app refusing to turn it on ("no internet connection"). |
+
+Limits worth knowing:
+
+- **Stopping ProxyForce takes the hotspot's internet with it.** Windows does not
+  move a running hotspot to another connection; toggle the hotspot off and on, or
+  reconnect ProxyForce.
+- **Only TCP gets through**, exactly as on the PC itself: the corporate proxy
+  carries nothing else, so apps that insist on QUIC/UDP fall back to TCP or fail.
+- **TLS inspection applies to hotspot devices too.** If the corporate proxy
+  re-signs HTTPS, each device needs the corporate CA installed, or it will show
+  certificate errors.
+- A Wi-Fi adapter that supports hosted networks is required; without one Windows
+  offers no hotspot at all and the diagnostics report says so.
+
+`diagnostics.txt` has a **Mobile Hotspot** section showing whether a hotspot is on
+and which adapter it is sharing.
 
 ---
 
@@ -197,6 +236,28 @@ scanner's own API endpoints. The only exemptions are the ones **you** make — s
 They are checked in that order, and a host that one source has already condemned
 is not passed to the next — VirusTotal's small daily budget is never spent
 re-confirming a known-bad host.
+
+**Each feed is replaced, not added to, when it is downloaded again** — a host the
+feed has dropped stops matching straight away. A feed that cannot be refreshed
+says so: the Scanning tab names the feed and shows what its server answered, and
+the log carries one line when it starts failing and one when it recovers. Its
+last copy keeps being used for 14 days; after that it is a list of where malware
+used to be, and is no longer matched against.
+
+> **URLhaus needs an account key since 21 October 2026.** abuse.ch retired the
+> open download ProxyForce uses (it now answers `410 Gone`) and requires a free
+> Auth-Key. Until ProxyForce is given one, only the OpenPhish feed is in use —
+> the Scanning tab shows this as `urlhaus: 410 Gone …`.
+
+**A phishing feed lists pages; ProxyForce can only block hosts** (HTTPS hides the
+path). An entry that names a site outright (`https://evil.example/`) blocks that
+site. An entry that names one page (`https://some-service.example/p/abc`) is
+different: on a service thousands of people publish to, blocking the host takes
+the whole service away over one stranger's link. So a page entry is passed to
+Safe Browsing and VirusTotal, which judge the host, and blocks only if one of
+them agrees; otherwise the Sites table notes *"one page on this site is
+listed…"* and the site stays reachable. With neither key configured there is
+nobody to ask, and a page entry blocks the host as before.
 
 ### The Scanning tab
 
@@ -244,6 +305,16 @@ so a block never needs the engine restarted. (It used to: the rules were
 written into `config.json`, loading that means a restart, a restart drops every
 connection for 10–40 seconds, and so blocking waited behind an **Apply** button.)
 That button now only appears if the rule-set file could not be written.
+
+**Blocks are re-checked and lifted by themselves.** A blocked host can no longer
+connect, so nothing would ever look at it again — a block used to be permanent
+until somebody cleared it by hand. Now, every 10 minutes, the scanner goes back
+to each blocked or flagged host whose verdict has run out (a day for
+"malicious") and asks every source again. The block comes off only when **every
+source that is switched on has answered in that round and none lists the host**.
+A source that could not be reached, or a VirusTotal answer still waiting in its
+queue, leaves the block exactly where it is. Blocks carried over from an older
+version are checked the same way shortly after start-up.
 
 ### Clearing a false positive
 
@@ -321,6 +392,14 @@ administrator-only workspace under `%ProgramData%`. Downloads are bounded and at
 unsafe archive paths and links are rejected, and the signed archive is verified and
 freshly extracted again immediately before installation. The new build must emit a
 positive readiness signal or the updater rolls back.
+
+The new version is **built next to the installed one** (`<folder>.new`) and
+verified there; only then are the two folders swapped, with two renames. The
+installed build is never without its files for longer than that instant — a
+power cut during an update leaves either the old version or the new one, not a
+half-copied folder that cannot start. Files in the install folder that are not
+part of the release (a corporate CA dropped into `_internal\ca`, anything else
+you put there) are carried across.
 
 ProxyForce remains portable and is not Authenticode-signed. Keep its folder in a
 trusted location: software already running as the same Windows user may otherwise
@@ -464,12 +543,20 @@ the symptom. `diagnostics.txt`'s **"NCSI connectivity"** / **"NCSI DNS probe"** 
 **"NCSI web probe"** sections (and a `NO INTERNET (NCSI)` verdict) show exactly which
 probe is failing.
 
-**Fix:** ProxyForce keeps NCSI active probing enabled, answers its DNS probe with the
-exact literal it expects, and routes its HTTP probe through the local forward-proxy
-that fixes plaintext port 80. Startup diagnostics wait for a quiet NCSI probe window
-instead of launching a burst of subprocesses at the same time. If the ProxyForce
-profile is still not `Internet`, ProxyForce re-announces the proxy configuration once
-and allows a second quiet window before producing diagnostics.
+**Fix:** ProxyForce keeps NCSI active probing enabled and answers **both** probes
+itself: the DNS probe with the exact literal Windows expects, and the HTTP probe
+(`http://www.msftconnecttest.com/connecttest.txt`) straight from its local
+forward-proxy, without asking the corporate proxy at all. The probe used to be
+relayed upstream, and on some starts the answer was slow or missing; Windows then
+rated the ProxyForce adapter `LocalNetwork` and kept that verdict for hours or days
+— which is also what made the mobile hotspot unavailable or share the wrong
+connection. The trade-off is deliberate: Windows is told "internet" whenever
+ProxyForce is connected, even in a moment when the corporate proxy itself is down.
+
+While connected, ProxyForce re-reads the adapter's rating every 30 seconds. A drop
+from `Internet` is logged once, with the recovery, and Windows is nudged to
+re-evaluate (a proxy-change broadcast, then a harmless route change on the adapter)
+after 1, 4 and 14 minutes and every 10 minutes after that.
 
 The report checks the **ProxyForce** profile specifically and includes the latest
 matching NCSI Operational event (`ActiveHttpProbeFailedButDnsSucceeded`,
@@ -627,6 +714,24 @@ Manager.
 
 ## Security Notes
 
+- **`%ProgramData%\ProxyForce` is locked down at every elevated start**: owner
+  Administrators; SYSTEM and Administrators full control; Users read-only;
+  nothing inherited from `%ProgramData%`. ProxyForce runs elevated and acts on
+  the files it keeps there (the saved proxy settings it restores, the CA bundle
+  every tool is pointed at, the block list), so a folder any user could write
+  to was a way for any user to steer an administrator's process. Links and
+  junctions found inside are removed rather than followed. Files that were
+  already there the first time this runs are kept and trusted as they are —
+  they hold your original proxy settings.
+- **Stop puts back only what ProxyForce itself changed.** The saved state
+  records both what was there before and what ProxyForce wrote. On Stop each
+  setting (system proxy, WinHTTP proxy, PAC URL, the proxy and CA environment
+  variables) is restored only if it still holds ProxyForce's value; one that an
+  administrator, a policy or you changed in the meantime is left alone and
+  named in the log. A setting that could not be read is never "restored" to
+  empty, and settings already pointing at ProxyForce's own listener are never
+  recorded as "the original". If the state cannot be saved, the takeover is
+  not made.
 - Passwords **and reputation API keys** are base64-obfuscated in `HKLM`. That is
   obfuscation, not encryption — any local user can read them back. For
   production, replace with a machine-scoped DPAPI blob in

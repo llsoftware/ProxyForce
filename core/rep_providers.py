@@ -34,6 +34,7 @@ trying to report on.
 import json
 import os
 import time
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -64,6 +65,12 @@ _FEED_SOURCES = (
 )
 # A corrupt or hostile feed should not exhaust memory.
 _FEED_MAX_BYTES = 32 * 1024 * 1024
+# A feed that cannot be renewed keeps matching against its last copy — for this
+# long. Past it the copy is a list of where malware used to be: sites on it have
+# long been cleaned up, and blocking them is breakage with no protection in it.
+_FEED_MAX_AGE = 14 * 86400
+# After a failed download, wait this long before asking the same feed again.
+_FEED_RETRY = 3600
 
 
 def _data_dir() -> str:
@@ -143,20 +150,33 @@ class LocalFeedProvider:
     """Known-bad hosts from free feeds, matched against an in-memory set.
 
     Costs one download per feed every few hours and nothing per host, so it runs
-    for every hostname regardless of how much traffic there is."""
+    for every hostname regardless of how much traffic there is.
+
+    Each feed's entries are held separately and REPLACED when the feed is
+    downloaded again: a host the feed has dropped stops matching. They used to
+    be merged into one set that only ever grew until the app was restarted.
+
+    A URL feed lists pages, not sites. An entry that names a site outright
+    (`https://evil.example/`) condemns the site; an entry that names one page of
+    it (`https://sharing-service.example/p/abc`) is kept apart as a "page
+    listing" — see page_listed() and the scanner for what that is worth."""
 
     name = "feeds"
 
     def __init__(self):
-        self._hosts = set()
-        self._fetched_at = {}     # source name -> epoch seconds
+        self._lock = threading.Lock()
+        self._by_source = {}      # source -> (whole-site hosts, page-only hosts)
+        self._fetched_at = {}     # source -> epoch seconds of the copy in use
+        self._errors = {}         # source -> why its last refresh failed
+        self._next_try = {}       # source -> epoch seconds; no retry before it
         self._loaded = False
 
     def available(self, cfg) -> bool:
         return bool(cfg.get("rep_feeds"))
 
     def entry_count(self) -> int:
-        return len(self._hosts)
+        data = list(self._by_source.values())
+        return sum(len(whole) + len(pages) for whole, pages in data)
 
     def last_refresh(self) -> float:
         """Epoch seconds of the most recent successful feed fetch, or 0."""
@@ -168,6 +188,10 @@ class LocalFeedProvider:
         return [(name, self._fetched_at.get(name, 0.0),
                  now - self._fetched_at.get(name, 0.0) > ttl)
                 for name, _url, ttl in _FEED_SOURCES]
+
+    def errors(self) -> dict:
+        """{feed name: why it could not be refreshed}. Empty when all is well."""
+        return dict(self._errors)
 
     # Feed parsing ------------------------------------------------------------
     @staticmethod
@@ -187,25 +211,36 @@ class LocalFeedProvider:
         return out
 
     @staticmethod
-    def _parse_urllist(text: str) -> set:
-        """A URL-per-line feed: keep the hostname only, since HTTPS paths are
-        never visible to us anyway (see the module docstring in core/reputation)."""
-        out = set()
+    def _parse_urllist(text: str) -> tuple:
+        """A URL-per-line feed → (hosts listed as a whole site, hosts of which
+        only particular pages are listed).
+
+        HTTPS paths are never visible to us (see the module docstring in
+        core/reputation), so a page cannot be blocked on its own — only the
+        whole host can. That is the right call for `https://evil.example/` and
+        the wrong one for a single link on a service thousands of people share."""
+        whole, pages = set(), set()
         for line in text.splitlines():
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
             try:
-                host = urllib.parse.urlsplit(line).hostname
+                parts = urllib.parse.urlsplit(line)
+                host = parts.hostname
             except Exception:
                 continue
-            if host:
-                out.add(host.lower().rstrip("."))
-        return out
+            if not host:
+                continue
+            host = host.lower().rstrip(".")
+            if parts.path in ("", "/") and not parts.query:
+                whole.add(host)
+            else:
+                pages.add(host)
+        return whole, pages - whole
 
-    def _parse(self, source: str, text: str) -> set:
+    def _parse(self, source: str, text: str) -> tuple:
         if source == "urlhaus":
-            return self._parse_hostfile(text)
+            return self._parse_hostfile(text), set()
         return self._parse_urllist(text)
 
     # Refresh -----------------------------------------------------------------
@@ -214,37 +249,59 @@ class LocalFeedProvider:
 
     def _load_cached(self):
         """Populate from disk so a restart is instantly useful and an offline
-        machine keeps the last good feed."""
-        for source, _url, _ttl in _FEED_SOURCES:
-            path = self._cache_path(source)
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    self._hosts |= self._parse(source, f.read())
-                self._fetched_at[source] = os.path.getmtime(path)
-            except Exception:
-                continue
-        self._loaded = True
+        machine keeps the last good feed — for as long as that copy is still
+        worth acting on (_FEED_MAX_AGE)."""
+        with self._lock:
+            if self._loaded:
+                return
+            now = time.time()
+            for source, _url, _ttl in _FEED_SOURCES:
+                path = self._cache_path(source)
+                try:
+                    fetched = os.path.getmtime(path)
+                    if now - fetched > _FEED_MAX_AGE:
+                        self._errors[source] = _too_old(fetched)
+                        continue
+                    with open(path, "r", encoding="utf-8") as f:
+                        self._by_source[source] = self._parse(source, f.read())
+                    self._fetched_at[source] = fetched
+                except Exception:
+                    continue
+            self._loaded = True
 
     def refresh(self, cfg, force=False) -> int:
         """Download any feed whose cache is older than its TTL. Returns the
         number of hosts now loaded. Never raises — a feed being unreachable must
-        not take the scanner down."""
+        not take the scanner down — but a failure is no longer silent: errors()
+        says which feed and why."""
         if not self._loaded:
             self._load_cached()
         if not self.available(cfg):
-            return len(self._hosts)
+            return self.entry_count()
         now = time.time()
         opener = None
         for source, url, ttl in _FEED_SOURCES:
-            if not force and now - self._fetched_at.get(source, 0) < ttl:
-                continue
+            fetched = self._fetched_at.get(source, 0)
+            if fetched and now - fetched > _FEED_MAX_AGE:
+                # Could not be renewed for so long that what it lists is history,
+                # not a threat list. Stop matching against it.
+                self._by_source.pop(source, None)
+                self._fetched_at.pop(source, None)
+                self._errors.setdefault(source, _too_old(fetched))
+            if not force:
+                if now - fetched < ttl:
+                    continue
+                if now < self._next_try.get(source, 0):
+                    continue        # failed recently; do not hammer it
             try:
                 if opener is None:
                     opener = _opener(cfg)
                 text = _download(opener, url)
-                hosts = self._parse(source, text)
-                if not hosts:
-                    continue    # empty parse = treat as a failed fetch, keep old
+                parsed = self._parse(source, text)
+                if not (parsed[0] or parsed[1]):
+                    # Far more likely a broken fetch than a genuinely empty
+                    # threat list: keep what we had.
+                    raise ValueError("the download contained no entries")
                 os.makedirs(_feed_dir(), exist_ok=True)
                 path = self._cache_path(source)
                 tmp = path + ".tmp"
@@ -253,14 +310,17 @@ class LocalFeedProvider:
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(tmp, path)
-                self._hosts |= hosts
+                self._by_source[source] = parsed        # replaces, never merges
                 self._fetched_at[source] = now
-            except Exception:
-                continue
-        return len(self._hosts)
+                self._errors.pop(source, None)
+                self._next_try.pop(source, None)
+            except Exception as e:
+                self._errors[source] = _why(e)
+                self._next_try[source] = now + _FEED_RETRY
+        return self.entry_count()
 
     def lookup(self, hosts, cfg) -> dict:
-        """Return {host: (status, detail)} for hosts this feed knows are bad.
+        """Return {host: (status, detail)} for hosts a feed lists as a site.
         Hosts it says nothing about are omitted — absence is not a clean verdict,
         only the absence of a known-bad listing."""
         if not self._loaded:
@@ -272,17 +332,59 @@ class LocalFeedProvider:
                 out[host] = ("malicious", f"listed in {self.name} ({hit})")
         return out
 
+    def page_listed(self, host: str):
+        """The feed that lists one or more PAGES on exactly this host (and not
+        the host as a whole), or None. Exact host only: a bad page on
+        `a.example` says nothing about `b.a.example`."""
+        if not self._loaded:
+            self._load_cached()
+        for source, (whole, pages) in list(self._by_source.items()):
+            if host in pages and host not in whole:
+                return source
+        return None
+
     def _match(self, host: str):
         """Exact host, then parent domains — a feed listing `evil.example` should
         also catch `cdn.evil.example`."""
-        if host in self._hosts:
+        sets = [whole for whole, _pages in list(self._by_source.values())]
+        if any(host in s for s in sets):
             return host
         parts = host.split(".")
         for i in range(1, len(parts) - 1):
             parent = ".".join(parts[i:])
-            if parent in self._hosts:
+            if any(parent in s for s in sets):
                 return parent
         return None
+
+
+def _too_old(fetched: float) -> str:
+    return ("no fresh copy since " + time.strftime("%d %b %Y", time.localtime(fetched))
+            + " — too old to act on, not used")
+
+
+def _why(e) -> str:
+    """One printable line saying why a feed download failed. For an HTTP error
+    the first line of the server's answer is included: it is often the whole
+    explanation ("exports now need an Auth-Key")."""
+    try:
+        if isinstance(e, urllib.error.HTTPError):
+            said = ""
+            try:
+                said = e.read(400).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            said = said.strip().splitlines()[0] if said.strip() else ""
+            said = "".join(c for c in said if 32 <= ord(c) < 127)[:160]
+            base = f"HTTP {e.code} {e.reason}"
+            if said and not said.lower().startswith(("<", "{")):
+                # The server's line usually starts with the same status text.
+                return said if said.startswith(str(e.code)) else f"{base}: {said}"
+            return base
+        reason = getattr(e, "reason", None)
+        text = str(reason if reason else e) or e.__class__.__name__
+        return "".join(c for c in text if 32 <= ord(c) < 127)[:160]
+    except Exception:
+        return "download failed"
 
 
 # ── Tier 1: Google Safe Browsing ──────────────────────────────────────────────

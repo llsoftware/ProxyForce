@@ -148,7 +148,19 @@ def _list_exempt() -> set:
     convention independent of whatever label/casing/table layout a given build's
     `CheckNetIsolation` chooses to print, and SID lines can't accidentally match it (they
     use hyphens, never an underscore)."""
+    listed = _list_exempt_checked()
+    return listed if listed is not None else set()
+
+
+def _list_exempt_checked():
+    """_list_exempt(), but None when the listing itself could not be obtained (a
+    PowerShell timeout at a busy logon, for one). "Could not ask" must never be
+    read as "nothing is exempt": a snapshot taken from it would make restore()
+    revoke exemptions the user had before ProxyForce, and a restore that trusted
+    it would revoke nothing and then throw the record away."""
     out = _ps("CheckNetIsolation LoopbackExempt -s")
+    if out.startswith("<command failed:"):
+        return None
     return set(_PFN_RE.findall(out))
 
 
@@ -206,7 +218,10 @@ def exempt_installed() -> "tuple[int, int]":
         if not pfns:
             return (0, 0)
         if _read_backup() is None:
-            _write_backup(sorted(_list_exempt()))
+            before = _list_exempt_checked()
+            if before is None:
+                return (0, 0)       # no trustworthy "before" -> change nothing
+            _write_backup(sorted(before))
         # ONE PROCESS PER PACKAGE, deliberately — see _checknetisolation's docstring
         # for why a single batched PowerShell script with an internal loop corrupts
         # the exemption list instead of populating it. Slower (~113 process spawns
@@ -231,7 +246,9 @@ def restore() -> bool:
         return False
     try:
         original = set(snap)
-        current = _list_exempt()
+        current = _list_exempt_checked()
+        if current is None:
+            return False            # keep the record; the next stop tries again
         added_by_us = current - original
         # Same one-process-per-package fix as exempt_installed() — a batched script
         # with an internal -d loop is the same suspect pattern, just in reverse.

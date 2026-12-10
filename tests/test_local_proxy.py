@@ -244,5 +244,91 @@ class ConnectTests(unittest.TestCase):
         self.assertNotIn(b"200 Connection established", resp)
 
 
+class LocalAnswerTests(unittest.TestCase):
+    """Windows' NCSI web probe is answered by the shim itself. The upstream in
+    these tests is a port nothing listens on: a request that reached it would
+    fail, so a 200 proves the answer was local."""
+
+    PROBE = [("www.msftconnecttest.com", "/connecttest.txt", "Microsoft Connect Test")]
+
+    def setUp(self):
+        self._orig = (local_proxy._IDLE_TIMEOUT, local_proxy._CONNECT_TIMEOUT)
+        local_proxy._IDLE_TIMEOUT = 5
+        local_proxy._CONNECT_TIMEOUT = 2
+        dead = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        dead.bind(("127.0.0.1", 0))
+        self.dead_port = dead.getsockname()[1]
+        dead.close()
+        self.shim = LocalForwardProxy("127.0.0.1", self.dead_port,
+                                      local_answers=self.PROBE)
+        self.port = self.shim.start()
+        self.addCleanup(self.shim.stop)
+
+    def tearDown(self):
+        local_proxy._IDLE_TIMEOUT, local_proxy._CONNECT_TIMEOUT = self._orig
+
+    def _ask(self, raw: bytes) -> bytes:
+        c = _client_to(self.port)
+        c.sendall(raw)
+        out = _recv_all(c)
+        c.close()
+        return out
+
+    def test_absolute_form_probe_is_answered_locally(self):
+        # The shape a proxy-aware client sends to the http= system-proxy entry.
+        resp = self._ask(b"GET http://www.msftconnecttest.com/connecttest.txt HTTP/1.1\r\n"
+                         b"Host: www.msftconnecttest.com\r\n\r\n")
+        self.assertTrue(resp.startswith(b"HTTP/1.1 200 OK\r\n"), resp)
+        self.assertIn(b"Content-Length: 22\r\n", resp)
+        self.assertTrue(resp.endswith(b"\r\n\r\nMicrosoft Connect Test"), resp)
+        self.assertEqual(self.shim.local_answers_served, 1)
+
+    def test_origin_form_probe_is_answered_locally(self):
+        # The shape NCSI itself sends when the TUN's port-80 rule redirects it.
+        resp = self._ask(b"GET /connecttest.txt HTTP/1.1\r\n"
+                         b"Host: www.msftconnecttest.com\r\nConnection: Close\r\n\r\n")
+        self.assertTrue(resp.endswith(b"Microsoft Connect Test"), resp)
+
+    def test_host_match_ignores_case_and_default_port(self):
+        resp = self._ask(b"GET http://WWW.MsftConnectTest.com:80/connecttest.txt HTTP/1.1\r\n"
+                         b"Host: WWW.MsftConnectTest.com:80\r\n\r\n")
+        self.assertTrue(resp.endswith(b"Microsoft Connect Test"), resp)
+
+    def test_head_gets_headers_only(self):
+        resp = self._ask(b"HEAD http://www.msftconnecttest.com/connecttest.txt HTTP/1.1\r\n"
+                         b"Host: www.msftconnecttest.com\r\n\r\n")
+        self.assertTrue(resp.startswith(b"HTTP/1.1 200 OK\r\n"), resp)
+        self.assertTrue(resp.endswith(b"\r\n\r\n"), resp)
+
+    def test_other_paths_and_hosts_are_still_relayed(self):
+        # Same host, different path / same path, different host / a POST: none
+        # may be answered locally. With a dead upstream that means no 200.
+        for raw in (
+            b"GET http://www.msftconnecttest.com/redirect HTTP/1.1\r\nHost: www.msftconnecttest.com\r\n\r\n",
+            b"GET http://example.com/connecttest.txt HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            b"GET http://evilwww.msftconnecttest.com.example/connecttest.txt HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"POST http://www.msftconnecttest.com/connecttest.txt HTTP/1.1\r\n"
+            b"Host: www.msftconnecttest.com\r\nContent-Length: 0\r\n\r\n",
+        ):
+            self.assertNotIn(b"Microsoft Connect Test", self._ask(raw), raw)
+        self.assertEqual(self.shim.local_answers_served, 0)
+
+    def test_no_local_answers_configured_relays_everything(self):
+        def responder(conn, head, overflow):
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nREAL")
+
+        up = _FakeUpstream(responder)
+        self.addCleanup(up.close)
+        shim = LocalForwardProxy("127.0.0.1", up.port)
+        port = shim.start()
+        self.addCleanup(shim.stop)
+        c = _client_to(port)
+        c.sendall(b"GET http://www.msftconnecttest.com/connecttest.txt HTTP/1.1\r\n"
+                  b"Host: www.msftconnecttest.com\r\n\r\n")
+        resp = _recv_all(c)
+        c.close()
+        self.assertTrue(resp.endswith(b"REAL"), resp)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

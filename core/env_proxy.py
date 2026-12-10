@@ -57,7 +57,12 @@ NOTES:
 import os
 import json
 import ctypes
+import logging
 import winreg
+
+from core import takeover_state
+
+_LOG = logging.getLogger("proxyforce.env_proxy")
 
 _USER_KEY = r"Environment"
 _MACHINE_KEY = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
@@ -100,7 +105,9 @@ def _snapshot() -> dict:
                     except FileNotFoundError:
                         entry[name] = None
         except OSError:
-            entry = {name: None for name in _ALL_VAR_NAMES}
+            # Unreadable is not "nothing set". Recorded as None so that restore
+            # leaves this hive alone instead of deleting whatever is really there.
+            entry = None
         snap[scope] = entry
     return snap
 
@@ -118,17 +125,22 @@ def _describe(snap: dict) -> str:
 
 # ── set / restore ─────────────────────────────────────────────────────────────
 
-def _set(http_url: str, https_url: str, no_proxy: str):
-    """Write HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY (both cases) into both the
-    machine environment and the current user's environment, as one group — ALL_PROXY
-    points at the forward-proxy (http_url): it is a superset that also relays CONNECT,
-    so it is the safe single-address choice for tools that don't split by scheme."""
-    values = {
+def _values(http_url: str, https_url: str, no_proxy: str) -> dict:
+    """name -> value for the whole group ("" = the variable is removed)."""
+    return {
         "HTTP_PROXY": http_url, "http_proxy": http_url,
         "HTTPS_PROXY": https_url, "https_proxy": https_url,
         "ALL_PROXY": http_url, "all_proxy": http_url,
         "NO_PROXY": no_proxy, "no_proxy": no_proxy,
     }
+
+
+def _set(http_url: str, https_url: str, no_proxy: str):
+    """Write HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY (both cases) into both the
+    machine environment and the current user's environment, as one group — ALL_PROXY
+    points at the forward-proxy (http_url): it is a superset that also relays CONNECT,
+    so it is the safe single-address choice for tools that don't split by scheme."""
+    values = _values(http_url, https_url, no_proxy)
     for scope, hive in _HIVES.items():
         try:
             with winreg.OpenKey(hive, _SUBKEYS[scope], 0, winreg.KEY_SET_VALUE) as k:
@@ -146,14 +158,18 @@ def _set(http_url: str, https_url: str, no_proxy: str):
 
 
 def _restore(snap: dict):
-    """Write the snapshotted *_proxy variables back verbatim (including 'was not
-    set', which deletes the value we added)."""
+    """Write the given *_proxy variables back verbatim (including 'was not set',
+    which deletes the value we added). `snap` is a restore PLAN: a hive or a name
+    that is not in it is not touched."""
     for scope, hive in _HIVES.items():
         entry = snap.get(scope) or {}
+        if not entry:
+            continue
         try:
             with winreg.OpenKey(hive, _SUBKEYS[scope], 0, winreg.KEY_SET_VALUE) as k:
-                for name in _ALL_VAR_NAMES:
-                    stored = entry.get(name)
+                for name, stored in entry.items():
+                    # Only the names present: one left out of the plan is a
+                    # value somebody else changed since, and stays as it is.
                     if stored is None:
                         try:
                             winreg.DeleteValue(k, name)
@@ -217,12 +233,22 @@ def point_at(http_url: str, https_url: str, no_proxy: str = "") -> str:
     (for the log), or '' if nothing was. Idempotent/crash-safe like
     system_proxy.point_at: if a backup already exists (a prior run set these and
     never restored), the existing backup is kept as the true original."""
-    if _read_backup() is None:
-        snap = _snapshot()
-        _write_backup(snap)
-        prev = _describe(snap)
+    applied = takeover_state.expected(_values(http_url, https_url, no_proxy), _HIVES)
+    current = _snapshot()
+    original, old_applied = takeover_state.load(_backup_path())
+    if original is None:
+        original = takeover_state.fresh_original(current, applied)
+        prev = _describe(original)
     else:
-        prev = ""   # mid-takeover from a previous run; original already saved
+        # A takeover that was never undone (the previous run was killed). What
+        # it saved is still the original — except for anything that has been
+        # changed by someone else since, which is the original now.
+        if old_applied is not None:
+            original = takeover_state.adopt(original, old_applied, applied, current)
+        prev = ""
+    # Saved BEFORE anything is changed, and it must succeed: without it there is
+    # no way back.
+    takeover_state.save(_backup_path(), original, applied)
     _set(http_url, https_url, no_proxy)
     return prev
 
@@ -230,10 +256,16 @@ def point_at(http_url: str, https_url: str, no_proxy: str = "") -> str:
 def restore() -> bool:
     """Restore the snapshotted *_proxy variables. Idempotent: no backup -> no-op.
     Returns True if a restore was performed."""
-    snap = _read_backup()
-    if snap is None:
+    original, applied = takeover_state.load(_backup_path())
+    if original is None:
+        _clear_backup()         # nothing usable in it (or nothing there at all)
         return False
-    _restore(snap)
+    plan = takeover_state.plan_restore(original, applied, _snapshot())
+    left = takeover_state.skipped(original, plan)
+    if left:
+        _LOG.info("env_proxy: left as found, changed by something else while "
+                  "ProxyForce was connected: %s", ", ".join(left))
+    _restore(plan)
     _clear_backup()
     return True
 

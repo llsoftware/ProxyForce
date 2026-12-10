@@ -25,6 +25,9 @@ from core._version import __version__ as APP_VERSION
 
 # Global mutex handle — kept alive for the process lifetime to maintain the lock.
 _SINGLE_INST_MUTEX = None
+# "Global\\" puts it in the machine-wide namespace, so the guard also holds across
+# user sessions (fast user switching, RDP). Exactly ONE backslash in the name.
+_SINGLE_INST_NAME = "Global\\ProxyForce_SingleInst_v2"
 _FAULT_LOG = None          # see _install_crash_logging
 
 
@@ -61,6 +64,17 @@ def setup_logging():
         # Avoid stacking duplicate handlers if setup_logging() runs more than once.
         if not any(isinstance(h, RotatingFileHandler) for h in root.handlers):
             root.addHandler(handler)
+        # The per-connection trace gets its own file. It is by far the busiest
+        # thing logged (thousands of lines a day), and in the shared file it
+        # rotated the start-up, diagnostic and error lines away within hours.
+        conn = logging.getLogger("proxyforce.conn")
+        if not conn.handlers:
+            conn_handler = RotatingFileHandler(
+                os.path.join(data_dir, "connections.log"),
+                maxBytes=2_000_000, backupCount=2, encoding="utf-8")
+            conn_handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+            conn.addHandler(conn_handler)
+            conn.propagate = False
     except Exception:
         pass
     _install_crash_logging()
@@ -132,11 +146,25 @@ def _acquire_single_instance() -> bool:
     """Return True if this is the first instance; False if one is already running."""
     global _SINGLE_INST_MUTEX
     try:
-        m   = ctypes.windll.kernel32.CreateMutexW(
-                  None, True, "Global\\\\ProxyForce_SingleInst_v2")
-        err = ctypes.windll.kernel32.GetLastError()
-        if err == 183:          # ERROR_ALREADY_EXISTS
-            ctypes.windll.kernel32.CloseHandle(m)
+        # The name used to be written with a doubled backslash after "Global",
+        # which is not a legal object name: CreateMutexW failed with
+        # ERROR_INVALID_NAME (123) on every launch, the check below never saw
+        # ERROR_ALREADY_EXISTS, and so this guard never once stopped a second
+        # instance (confirmed 2026-12-09). Two elevated copies then fight over
+        # the same TUN adapter, ports and system-proxy backup.
+        #
+        # use_last_error + get_last_error(): ctypes makes Windows calls of its
+        # own between ours and a later kernel32.GetLastError(), so that value is
+        # not reliably the one CreateMutexW set.
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        ctypes.set_last_error(0)
+        m   = k32.CreateMutexW(None, True, _SINGLE_INST_NAME)
+        err = ctypes.get_last_error()
+        if m and err == 183:    # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(m)
             return False
         _SINGLE_INST_MUTEX = m  # keep the handle alive
         return True
@@ -204,6 +232,25 @@ def run_selftest(logger):
     sys.exit(0 if ok else 4)
 
 
+# ─── Data folder ──────────────────────────────────────────────────────────────
+
+def _protect_data_dir(logger):
+    """Make %ProgramData%\\ProxyForce writable by administrators only (see
+    core/secure_store for why). The updater's own workspace is left out: it has
+    stricter permissions of its own."""
+    try:
+        from core import secure_store, updater
+        data_dir = get_data_dir()
+
+        def log(msg, level="info"):
+            (logger.warning if level == "warning" else logger.info)(msg)
+
+        secure_store.protect_data_dir(data_dir, log=log,
+                                      skip=[updater.update_dir()])
+    except Exception:
+        logger.exception("Could not lock down the data folder")
+
+
 # ─── Main ─────────────────────────────────────────────────────────────────────
 
 def main():
@@ -257,6 +304,11 @@ def main():
             updater.mark_update_started(txid)
     except Exception:
         pass
+
+    # ── Lock the data folder down before anything in it is read or acted on.
+    # After the "started" marker above (a first-time lock-down walks the folder),
+    # before the GUI (which restores settings from files kept there).
+    _protect_data_dir(logger)
 
     # ── Launch GUI (which owns and runs the sing-box engine directly) ──
     from gui.app import main as gui_main

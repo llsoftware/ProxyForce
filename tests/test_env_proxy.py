@@ -124,16 +124,47 @@ class PointAtTests(unittest.TestCase):
         backup so it comes back on restore, rather than being silently dropped."""
         prev = env_proxy.point_at("http://127.0.0.1:1", "http://127.0.0.1:2", "")
         self.assertIn("user:no_proxy=localhost", prev)
-        self.assertEqual(env_proxy._read_backup(), self._fake_prior)
+        self.assertEqual(self._original(), self._fake_prior)
+
+    def _original(self):
+        from core import takeover_state
+        return takeover_state.load(env_proxy._backup_path())[0]
+
+    def test_a_failed_save_stops_the_takeover(self):
+        """No saved original, no way back: the variables must not be changed."""
+        from core import takeover_state
+        real = takeover_state.save
+
+        def refuse(*a, **k):
+            raise OSError("disk full")
+        takeover_state.save = refuse
+        try:
+            with self.assertRaises(OSError):
+                env_proxy.point_at("http://127.0.0.1:1", "http://127.0.0.1:2", "")
+        finally:
+            takeover_state.save = real
+        self.assertEqual(self._set_calls, [])
+
+    def test_a_proxy_set_by_someone_else_after_a_killed_run_becomes_the_original(self):
+        env_proxy.point_at("http://127.0.0.1:1", "http://127.0.0.1:2", "b1")
+        changed = {
+            "user": {n: None for n in env_proxy._ALL_VAR_NAMES},
+            "machine": {**{n: None for n in env_proxy._ALL_VAR_NAMES},
+                        "HTTP_PROXY": ["http://new-corp:3128", 1]},
+        }
+        env_proxy._snapshot = lambda: changed
+        env_proxy.point_at("http://127.0.0.1:1", "http://127.0.0.1:2", "b1")
+        self.assertEqual(self._original()["machine"]["HTTP_PROXY"],
+                         ["http://new-corp:3128", 1])
 
     def test_crash_safe_keeps_first_backup(self):
         env_proxy.point_at("http://127.0.0.1:1", "http://127.0.0.1:2", "b1")
-        first = env_proxy._read_backup()
+        first = self._original()
         prev = env_proxy.point_at("http://127.0.0.1:9", "http://127.0.0.1:9", "b2")
         self.assertEqual(prev, "")                                  # doesn't re-snapshot
         self.assertEqual(self._set_calls[-1],
                          ("http://127.0.0.1:9", "http://127.0.0.1:9", "b2"))  # but still re-asserts
-        self.assertEqual(env_proxy._read_backup(), first)           # true original preserved
+        self.assertEqual(self._original(), first)                   # true original preserved
 
 
 class RestoreTests(unittest.TestCase):
@@ -165,6 +196,30 @@ class RestoreTests(unittest.TestCase):
         self.assertTrue(env_proxy.restore())
         self.assertEqual(self._restore_calls[-1], snap)
         self.assertIsNone(env_proxy._read_backup())   # cleared after restore
+
+    def test_a_variable_changed_during_the_run_is_not_restored_over(self):
+        """NO_PROXY was edited by the user while connected. Stop used to delete
+        it (the snapshot said it had not existed)."""
+        from core import takeover_state
+        names = env_proxy._ALL_VAR_NAMES
+        original = {"user": {n: None for n in names},
+                    "machine": {n: None for n in names}}
+        applied = takeover_state.expected(
+            env_proxy._values("http://127.0.0.1:1", "http://127.0.0.1:2", "localhost"),
+            ("user", "machine"))
+        takeover_state.save(env_proxy._backup_path(), original, applied)
+        live = {s: dict(applied[s]) for s in applied}
+        live["user"]["NO_PROXY"] = ["localhost,build.internal", 1]
+        real = env_proxy._snapshot
+        env_proxy._snapshot = lambda: live
+        try:
+            self.assertTrue(env_proxy.restore())
+        finally:
+            env_proxy._snapshot = real
+        plan = self._restore_calls[-1]
+        self.assertNotIn("NO_PROXY", plan["user"])
+        self.assertIn("NO_PROXY", plan["machine"])
+        self.assertIn("HTTP_PROXY", plan["user"])
 
 
 class ReadOnlyReadersTests(unittest.TestCase):

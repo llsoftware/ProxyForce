@@ -46,6 +46,10 @@ import logging
 from core._version import __version__ as APP_VERSION
 
 logger = logging.getLogger("proxyforce.singbox")
+# Per-connection trace; main.setup_logging gives it a file of its own.
+conn_logger = logging.getLogger("proxyforce.conn")
+# Anything else ("info", "success", "debug") stays INFO so it is still written.
+_LOG_LEVELS = {"error": logging.ERROR, "warning": logging.WARNING}
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -145,6 +149,26 @@ _DEFAULT_LOG_LEVEL  = "info"
 
 _NCSI_SETTLE_SECONDS = 10
 _NCSI_REFRESH_SECONDS = 8
+# After those two windows, keep checking (natively — no subprocess) this many
+# more times, _NCSI_LATE_POLL_SECONDS apart, before writing the report. Windows
+# has consistently reached "Internet" ~25 s after the adapter appears (NCSI
+# Operational log, Oct–Dec 2026), i.e. just AFTER the two windows above, so the
+# report used to race the very thing it was reporting on.
+_NCSI_LATE_POLLS = 10
+_NCSI_LATE_POLL_SECONDS = 2
+
+# Steady-state watch on what Windows believes about the ProxyForce adapter (see
+# _watch_ncsi). The read is one in-process call, so the period is about how soon
+# a change is noticed, not about cost.
+_NCSI_WATCH_SECONDS = 30
+# Seconds the adapter must have been below "Internet" before each successive
+# nudge; the last value repeats. Windows normally gets there by itself ~25 s
+# after the adapter appears, so the first nudge waits well past that.
+_NCSI_NUDGE_DELAYS = (60, 180, 600)
+# TEST-NET-1 (RFC 5737): never a real destination, and already covered by the
+# 128.0.0.0/1 capture route, so adding and removing a host route for it on the
+# TUN changes no packet's path — it only makes Windows see a route change.
+_NCSI_NUDGE_ROUTE = "192.0.2.254/32"
 
 
 class SingBoxState(Enum):
@@ -172,6 +196,11 @@ class ProxyConfig:
     # plus NXDOMAIN DNS rules, so a flagged host neither resolves nor connects.
     rep_blocklist: list = None
     rep_allowlist: list = None      # false-positive overrides; never blocked
+    # Windows Mobile Hotspot (see core/hotspot). hotspot_share: whenever a
+    # hotspot is on, make it share the TUN so its devices are captured too.
+    # hotspot_autostart: switch the hotspot on when the engine connects.
+    hotspot_share: bool = True
+    hotspot_autostart: bool = False
 
     def __post_init__(self):
         if self.bypass_list is None:
@@ -500,6 +529,8 @@ def make_proxy_config(cfg: dict) -> "ProxyConfig":
         ca_cert_path=cfg.get("ca_cert_path", ""),
         rep_blocklist=cfg.get("rep_blocklist", []),
         rep_allowlist=cfg.get("rep_allowlist", []),
+        hotspot_share=bool(cfg.get("hotspot_share", True)),
+        hotspot_autostart=bool(cfg.get("hotspot_autostart", False)),
     )
 
 
@@ -540,6 +571,12 @@ class SingBoxController:
         self._trace_conns = True
         self._uwp_thread: Optional[threading.Thread] = None
         self._uwp_sweep_ticks = 0
+        self._hotspot = None            # core.hotspot.HotspotGuard, one per run
+        # _watch_ncsi state: None = no reading yet this run.
+        self._ncsi_good: Optional[bool] = None
+        self._ncsi_next_check = 0.0
+        self._ncsi_bad_since = 0.0
+        self._ncsi_nudges = 0
 
     # ── helpers ───────────────────────────────────────────────────────────────
 
@@ -549,9 +586,17 @@ class SingBoxController:
             self.on_state_change(state)
 
     def _log(self, msg: str, level: str = "info"):
-        logger.info(msg)
+        logger.log(_LOG_LEVELS.get(level, logging.INFO), msg)
         if self.on_log:
             self.on_log(msg, level)
+
+    def _trace_conn(self, msg: str):
+        """A per-connection line. Same place on screen, its own file on disk:
+        thousands of these a day pushed every start-up, diagnostic and error line
+        out of the rotating proxyforce.log within hours."""
+        conn_logger.info(msg)
+        if self.on_log:
+            self.on_log(msg, "info")
 
     def _normalized_bypass(self):
         """Normalize cfg.bypass_list ONCE, shared by _render_config,
@@ -918,12 +963,14 @@ class SingBoxController:
         if not self.config.host:
             self._set_state(SingBoxState.ERROR)
             self._log("No proxy host configured.", "error")
+            self._restore_stale_takeover()
             return
 
         sb = _find_singbox_exe()
         if not sb:
             self._set_state(SingBoxState.ERROR)
             self._log("sing-box.exe not found in the install folder (vendor/singbox).", "error")
+            self._restore_stale_takeover()
             return
 
         # Reserve the forward-proxy port here too (not just clash/local-proxy):
@@ -967,6 +1014,7 @@ class SingBoxController:
             if chk.returncode != 0:
                 self._set_state(SingBoxState.ERROR)
                 self._log(f"sing-box config invalid: {(chk.stderr or chk.stdout).strip()}", "error")
+                self._restore_stale_takeover()
                 return
         except Exception as e:
             self._log(f"Could not run sing-box check ({e}); attempting to start anyway.", "warning")
@@ -1056,6 +1104,7 @@ class SingBoxController:
             else:
                 self._log(f"sing-box did not become ready in time. {tail}", "error")
             self._close_log()
+            self._restore_stale_takeover()
             return
 
     def _launch_proc(self, sb: str, cfg_path: str) -> bool:
@@ -1085,6 +1134,7 @@ class SingBoxController:
             self._set_state(SingBoxState.ERROR)
             self._log(f"Failed to launch sing-box: {e}", "error")
             self._close_log()
+            self._restore_stale_takeover()
             return False
         # Assign to the kill-on-close job so a GUI crash still cleans up.
         try:
@@ -1143,6 +1193,10 @@ class SingBoxController:
         # also VERIFIES the enforcement above took (expects 2/2 split routes).
         threading.Thread(target=self._run_diagnostics_after_ncsi_settle,
                          daemon=True).start()
+        self._ncsi_good = None
+        self._ncsi_nudges = 0
+        self._ncsi_next_check = time.monotonic() + _NCSI_WATCH_SECONDS
+        self._hotspot = self._make_hotspot_guard()
         while not self._stop_event.is_set():
             if self._proc.poll() is not None:
                 self._set_state(SingBoxState.ERROR)
@@ -1156,6 +1210,10 @@ class SingBoxController:
                 self._close_log()
                 return
             self._poll_stats()
+            # Both are a single cheap in-process check per tick; anything slow
+            # they decide to do runs on its own thread (see each method).
+            self._watch_ncsi()
+            self._tick_hotspot()
             # Re-sweep UWP loopback exemptions every ~5 minutes (this loop ticks
             # every 2s) so a package installed WHILE ProxyForce is running (e.g.
             # a Store app the user just downloaded) also gets exempted, not just
@@ -1391,11 +1449,11 @@ class SingBoxController:
             else:
                 tag = (chains[0] if chains else (c.get("rule") or "?"))
             dest = f"{host}:{port}" if port else str(host)
-            self._log(f"  conn  {dest}  [{net}]  ->  {tag}")
+            self._trace_conn(f"  conn  {dest}  [{net}]  ->  {tag}")
             shown += 1
         extra = len(new) - shown
         if extra > 0:
-            self._log(f"  conn  … +{extra} more new connection(s) this tick")
+            self._trace_conn(f"  conn  … +{extra} more new connection(s) this tick")
 
     # ── capture-route enforcement (THE Win 10 fix) ────────────────────────────────
 
@@ -1541,13 +1599,20 @@ class SingBoxController:
         written, so binding that exact port here (not an ephemeral one) is required or
         TUN-captured port-80 traffic (NCSI, WPAD) gets connection-refused instead."""
         try:
-            from core import local_proxy
+            from core import local_proxy, ncsi
             basic = self.config.auth_type == "basic"
+            # Windows' connectivity probe is answered by the forward proxy
+            # itself rather than relayed — see LocalForwardProxy._local_answer
+            # for why one relayed GET is not a sound basis for that verdict.
+            try:
+                probe = [ncsi.web_probe()]
+            except Exception:
+                probe = []
             prx = local_proxy.LocalForwardProxy(
                 self._proxy_connect_host or self.config.host, int(self.config.port),
                 username=(self.config.username if basic else ""),
                 password=(self.config.password if basic else ""),
-                on_log=self.on_log)
+                on_log=self.on_log, local_answers=probe)
             self._http_proxy_port = prx.start(port=self._http_proxy_port)
             self._http_proxy = prx
             self._log(f"Local HTTP forward-proxy up on 127.0.0.1:{self._http_proxy_port} "
@@ -1730,6 +1795,16 @@ class SingBoxController:
         if uwp is not None and uwp.is_alive() and uwp is not threading.current_thread():
             uwp.join(timeout=timeout)
 
+    def _restore_stale_takeover(self):
+        """For a start that failed before it got anywhere. This run changed
+        nothing, but an earlier one that was killed (power loss, a crash, the
+        process ended from Task Manager) never undid ITS takeover: the system
+        proxy and the proxy environment variables still point at our local
+        ports, where nothing is listening now. Left alone that breaks every
+        proxy-aware program until the next successful connect, so put the
+        saved originals back. No saved state -> nothing happens."""
+        self._restore_system_proxy()
+
     def _restore_system_proxy(self):
         """Restore the system proxy snapshotted at start. Idempotent (no-op if
         already restored / nothing was taken over)."""
@@ -1774,6 +1849,126 @@ class SingBoxController:
         except Exception as e:
             self._log(f"Could not restore the NCSI active-probing setting: {e}", "warning")
 
+    # ── Windows' own view of the adapter: watch it for the whole run ──────────────
+
+    def _watch_ncsi(self):
+        """Notice when Windows stops (or never starts) rating the ProxyForce
+        adapter as Internet-connected, say so in the log, and nudge it.
+
+        Until now this was sampled exactly once, ~20 s after start, and the
+        result was only ever written to diagnostics.txt — so an adapter that
+        was stuck at "no internet" (see core/ncsi's module docstring) stayed
+        that way silently until the next restart, and the app log rotated the
+        one line about it away within a day. The reading is a single in-process
+        call, so it is taken every _NCSI_WATCH_SECONDS for as long as the engine
+        runs, and every change is logged with a timestamp next to the
+        connections it affected.
+
+        The local probe answer (core/local_proxy) is what makes Windows' own
+        probe succeed; this is the backstop for a run where Windows did not
+        probe again at all. A nudge is two harmless "something changed" signals
+        — re-announcing the proxy configuration, and adding then removing a
+        host route for a documentation-only address on the TUN — which are the
+        kinds of event Windows re-evaluates an adapter on."""
+        now = time.monotonic()
+        if now < self._ncsi_next_check:
+            return
+        self._ncsi_next_check = now + _NCSI_WATCH_SECONDS
+        try:
+            from core import ncsi
+            level = ncsi.interface_level(TUN_NAME)
+        except Exception:
+            return
+        if level is None:
+            return                       # unreadable on this Windows build
+        if ncsi.is_internet(level):
+            if self._ncsi_good is False:
+                took = int(now - self._ncsi_bad_since)
+                self._log("Windows now rates the ProxyForce adapter as "
+                          f"Internet-connected again (after {took}s"
+                          + (f", {self._ncsi_nudges} nudge(s)" if self._ncsi_nudges
+                             else "") + ").")
+            self._ncsi_good = True
+            self._ncsi_nudges = 0
+            return
+        if self._ncsi_good is not False:
+            was_good = self._ncsi_good is True
+            self._ncsi_good = False
+            self._ncsi_bad_since = now
+            self._ncsi_nudges = 0
+            self._log("Windows rates the ProxyForce adapter as "
+                      f"'{ncsi.level_name(level)}', not Internet-connected"
+                      + (" (it was Internet a moment ago)" if was_good else "")
+                      + ". Traffic is still captured and proxied, but Mobile "
+                      "Hotspot, Store, Spotlight and Teams act on this rating — "
+                      "watching it and asking Windows to re-check.", "warning")
+            return
+        delays = _NCSI_NUDGE_DELAYS
+        due = sum(delays[:self._ncsi_nudges + 1]) if self._ncsi_nudges < len(delays) \
+            else sum(delays) + delays[-1] * (self._ncsi_nudges - len(delays) + 1)
+        if now - self._ncsi_bad_since >= due:
+            self._ncsi_nudges += 1
+            threading.Thread(target=self._nudge_ncsi, args=(self._ncsi_nudges,),
+                             name="pf-ncsi-nudge", daemon=True).start()
+
+    def _nudge_ncsi(self, attempt: int):
+        """Give Windows a reason to re-evaluate the ProxyForce adapter. Changes
+        nothing durable: the proxy settings are re-announced as they are, and
+        the route added is removed again in the same command."""
+        try:
+            from core import system_proxy
+            system_proxy.refresh()
+        except Exception:
+            pass
+        if attempt >= 2:
+            # A route change on the adapter itself, from the second nudge on.
+            self._ps(
+                "$ErrorActionPreference='SilentlyContinue';"
+                "$a=Get-NetAdapter -Name '" + TUN_NAME + "';"
+                "if($a){New-NetRoute -DestinationPrefix '" + _NCSI_NUDGE_ROUTE + "' "
+                "-InterfaceIndex $a.ifIndex -NextHop '0.0.0.0' -RouteMetric 1 "
+                "-PolicyStore ActiveStore | Out-Null; Start-Sleep -Milliseconds 300;"
+                "Remove-NetRoute -DestinationPrefix '" + _NCSI_NUDGE_ROUTE + "' "
+                "-InterfaceIndex $a.ifIndex -Confirm:$false}", timeout=20)
+        if attempt in (1, 2) or attempt % 6 == 0:      # keep a long outage quiet
+            self._log(f"Asked Windows to re-check the ProxyForce adapter's "
+                      f"internet status (attempt {attempt}).")
+
+    # ── Mobile Hotspot: keep it sharing the tunnel ────────────────────────────────
+
+    def _make_hotspot_guard(self):
+        """A HotspotGuard for this engine run, or None if it cannot be built.
+        One per run on purpose: the TUN adapter is new each time, and the guard
+        treats the first hotspot it sees as needing a fresh binding."""
+        try:
+            from core import hotspot, ncsi
+            return hotspot.HotspotGuard(
+                lambda: ncsi.interface_guid(TUN_NAME), self._log,
+                share=getattr(self.config, "hotspot_share", True),
+                autostart=getattr(self.config, "hotspot_autostart", False),
+                ready_fn=lambda: ncsi.is_internet(ncsi.interface_level(TUN_NAME)))
+        except Exception as e:
+            self._log(f"Hotspot sharing is unavailable: {e}", "warning")
+            return None
+
+    def _tick_hotspot(self):
+        guard = self._hotspot
+        if guard is None:
+            return
+        try:
+            guard.tick()
+        except Exception:
+            pass          # the guard logs its own failures; never stop the loop
+
+    def set_hotspot_options(self, share: bool, autostart: bool):
+        """Apply the two hotspot settings to the RUNNING engine — neither
+        changes sing-box's configuration, so neither needs a reconnect."""
+        self.config.hotspot_share = bool(share)
+        self.config.hotspot_autostart = bool(autostart)
+        guard = self._hotspot
+        if guard is not None:
+            guard.set_options(share, autostart)
+
     # ── diagnostics (ground-truth capture for the "green but no capture" bug) ──────
 
     def _ps(self, command: str, timeout: int = 20) -> str:
@@ -1787,7 +1982,22 @@ class SingBoxController:
             return f"<command failed: {e}>"
 
     def _proxyforce_connectivity(self) -> str:
-        """Return NCSI's IPv4 capability for the ProxyForce interface only."""
+        """Return NCSI's IPv4 capability for the ProxyForce interface only, in
+        Get-NetConnectionProfile's vocabulary ("Internet", "LocalNetwork", …).
+
+        Asked natively first (core/ncsi.interface_level — no subprocess, so it
+        cannot itself disturb the probe it is waiting on); PowerShell only where
+        that call is unavailable (before Windows 10 2004)."""
+        try:
+            from core import ncsi
+            level = ncsi.interface_level(TUN_NAME)
+        except Exception:
+            level = None
+        if level is not None:
+            if ncsi.is_internet(level):
+                return "Internet"
+            return {ncsi.LEVEL_LOCAL: "LocalNetwork",
+                    ncsi.LEVEL_NONE: "NoTraffic"}.get(level, "Unknown")
         return self._ps(
             "(Get-NetConnectionProfile -InterfaceAlias 'ProxyForce' "
             "-ErrorAction SilentlyContinue).IPv4Connectivity").strip()
@@ -1814,6 +2024,11 @@ class SingBoxController:
                 self._log(f"Could not refresh NCSI after startup: {e}", "warning")
             if self._stop_event.wait(_NCSI_REFRESH_SECONDS):
                 return
+            for _ in range(_NCSI_LATE_POLLS):
+                if self._proxyforce_connectivity() == "Internet":
+                    break
+                if self._stop_event.wait(_NCSI_LATE_POLL_SECONDS):
+                    return
         self._run_diagnostics()
 
     def _run_diagnostics(self):
@@ -2297,6 +2512,45 @@ class SingBoxController:
                  "Store/UWP apps CANNOT reach the local proxy — Microsoft Store and other "
                  "Store apps will fail to load")
 
+            # ── Mobile Hotspot: is it on, and is it sharing the TUN? A hotspot
+            # sharing any other adapter hands its devices fakeip answers and then
+            # NATs them straight out of the physical NIC — nothing is captured
+            # and nothing loads (see core/hotspot). Read-only here; the
+            # HotspotGuard in the supervisor loop is what corrects it.
+            try:
+                from core import hotspot, ncsi as _ncsi
+                hs = hotspot.status(_ncsi.interface_guid(TUN_NAME))
+                hs_line = hotspot.describe(hs)
+                hs_on = hs.get("ok") and hs.get("state") == "On"
+                hs_pub = hs.get("public") or []
+                hs_ours = (hs.get("tun_guid") or "") in hs_pub
+            except Exception as e:
+                hs_line, hs_on, hs_pub, hs_ours = f"<unavailable: {e}>", False, [], False
+            if not hs_on:
+                hs_verdict = "PASS — no mobile hotspot is on (nothing to route)."
+            elif hs_ours:
+                hs_verdict = ("PASS — the hotspot shares the ProxyForce adapter; its "
+                              "devices are captured and proxied.")
+            elif hs_pub:
+                hs_verdict = ("WARN — the hotspot is sharing ANOTHER adapter, so its "
+                              "devices bypass ProxyForce and cannot load anything. "
+                              + ("ProxyForce re-points it automatically within a few "
+                                 "seconds; re-run diagnostics if this persists."
+                                 if getattr(self.config, "hotspot_share", True) else
+                                 "Enable 'Route Wi-Fi hotspot devices through "
+                                 "ProxyForce' in Settings."))
+            else:
+                hs_verdict = ("PASS — a hotspot is on; Windows does not record which "
+                              "adapter it shares (ProxyForce binds it to its own "
+                              "adapter when it sees one start).")
+            section(fh, "Mobile Hotspot (must share the ProxyForce adapter)",
+                    hs_line, hs_verdict)
+            if hs_on:
+                step(hs_ours or not hs_pub,
+                     "mobile hotspot shares the ProxyForce adapter" if hs_ours else
+                     ("mobile hotspot is on" if not hs_pub else
+                      "mobile hotspot shares ANOTHER adapter — its devices bypass ProxyForce"))
+
             # ── What sing-box itself saw ──
             conns = self._clash_get("/connections") or {}
             clist = conns.get("connections") or []
@@ -2526,6 +2780,19 @@ class SingBoxController:
         end = time.time() + 6
         while time.time() < end and self._tun_adapter_exists():
             time.sleep(0.3)
+
+        # A hotspot we pointed at the TUN has just lost its upstream. Windows
+        # does not move it to another adapter by itself, so say so rather than
+        # leave the user wondering why the phones went offline.
+        guard, self._hotspot = self._hotspot, None
+        if guard is not None:
+            guard.join(5)
+            if guard.binds:
+                self._log("The mobile hotspot was sharing ProxyForce's connection; "
+                          "its devices are offline until ProxyForce connects again "
+                          "(it re-attaches the hotspot by itself), or until you "
+                          "switch the hotspot off and on to share another adapter.",
+                          "warning")
 
         # Stop the local forward-proxy and put the Windows system proxy back exactly
         # as we found it.

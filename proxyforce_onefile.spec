@@ -71,6 +71,12 @@ a = Analysis(
         'core.forward_failures',
         'core.reputation',
         'core.rep_providers',
+        'core.ncsi',
+        'core.hotspot',
+        'core.appcontainer',
+        'core.secure_store',
+        'core.takeover_state',
+        'gui.dpi_guard',
         # auto-updater (lazily imported in main.py for --apply-update)
         'core.updater',
         'core._version',

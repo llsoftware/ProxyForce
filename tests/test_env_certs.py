@@ -329,12 +329,37 @@ class ApplyRestoreTests(unittest.TestCase):
         env_certs.apply()
         with open(env_certs._backup_path()) as f:
             first = json.load(f)
+        ours = env_certs._values(env_certs.bundle_path(), env_certs.corporate_path())
         env_certs._snapshot = lambda: {
-            "user": {n: ["OURS", 1] for n in env_certs._ALL_VAR_NAMES},
-            "machine": {n: ["OURS", 1] for n in env_certs._ALL_VAR_NAMES}}
+            "user": {n: [ours[n], 1] for n in env_certs._ALL_VAR_NAMES},
+            "machine": {n: [ours[n], 1] for n in env_certs._ALL_VAR_NAMES}}
         env_certs.apply()
         with open(env_certs._backup_path()) as f:
             self.assertEqual(json.load(f), first)
+
+    def test_our_own_bundle_path_is_never_recorded_as_the_original(self):
+        """The saved state was lost while the variables still pointed at our
+        bundle: recording that would 'restore' it forever."""
+        ours = env_certs._values(env_certs.bundle_path(), env_certs.corporate_path())
+        env_certs._snapshot = lambda: {
+            "user": {n: [ours[n], 1] for n in env_certs._ALL_VAR_NAMES},
+            "machine": {n: None for n in env_certs._ALL_VAR_NAMES}}
+        env_certs.apply()
+        with open(env_certs._backup_path()) as f:
+            saved = json.load(f)
+        self.assertTrue(all(v is None for v in saved["original"]["user"].values()))
+
+    def test_a_variable_changed_during_the_run_is_left_alone_on_restore(self):
+        env_certs.apply()
+        ours = env_certs._values(env_certs.bundle_path(), env_certs.corporate_path())
+        live = {"user": {n: [ours[n], 1] for n in env_certs._ALL_VAR_NAMES},
+                "machine": {n: [ours[n], 1] for n in env_certs._ALL_VAR_NAMES}}
+        live["machine"]["SSL_CERT_FILE"] = [r"C:\\certs\\mine.pem", 1]
+        env_certs._snapshot = lambda: live
+        self.assertTrue(env_certs.restore())
+        plan = self.restore_calls[-1]
+        self.assertNotIn("SSL_CERT_FILE", plan["machine"])
+        self.assertIn("SSL_CERT_FILE", plan["user"])
 
 
 class VariableSetTests(unittest.TestCase):

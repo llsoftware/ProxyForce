@@ -277,26 +277,31 @@ def restore() -> bool:
     created them in. Idempotent: no backup -> no-op. Returns True if anything was
     removed."""
     created = _read_backup()
-    if not created:
+    if not created or not isinstance(created, list):
+        if created is not None:
+            _clear_backup()         # not a list we wrote — nothing to act on
         return False
+    # The backup file lives in a folder ordinary users can write to, and this runs
+    # elevated. So the file only says WHICH alias to remove from WHICH truststore;
+    # the keytool that gets executed always comes from our own discovery of the
+    # installed JDKs, never from a path derived from the file. (Deriving it from
+    # the recorded keystore path let anyone who could write that file have an
+    # arbitrary "keytool.exe" run as administrator at the next disconnect.)
+    known = {ks.lower(): (ks, keytool) for ks, keytool in find_keystores()}
     removed = 0
     for entry in created:
-        keystore = entry.get("keystore", "")
-        alias = entry.get("alias", "")
+        if not isinstance(entry, dict):
+            continue
+        keystore = str(entry.get("keystore") or "")
+        alias = str(entry.get("alias") or "")
         if not keystore or not alias or not alias.startswith(_ALIAS_PREFIX):
             continue    # never delete something we did not create
-        keytool = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(keystore))),
-            "bin", "keytool.exe")
-        if not os.path.isfile(keytool):
-            # Java 8 layout: <home>\jre\lib\security\cacerts -> one level further up.
-            keytool = os.path.join(
-                os.path.dirname(os.path.dirname(os.path.dirname(
-                    os.path.dirname(keystore)))), "bin", "keytool.exe")
-        if not os.path.isfile(keytool) or not os.path.isfile(keystore):
+        match = known.get(os.path.normpath(keystore).lower())
+        if match is None:
             continue    # JDK uninstalled since we imported — nothing to undo
+        real_keystore, keytool = match
         rc, _ = _run([keytool, "-delete", "-alias", alias,
-                      "-keystore", keystore, "-storepass", _DEFAULT_STOREPASS])
+                      "-keystore", real_keystore, "-storepass", _DEFAULT_STOREPASS])
         if rc == 0:
             removed += 1
     _clear_backup()

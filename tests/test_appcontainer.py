@@ -206,6 +206,15 @@ class ExemptInstalledTests(unittest.TestCase):
         appcontainer.exempt_installed()
         self.assertEqual(appcontainer._read_backup(), ["already.exempt_abc"])
 
+    def test_a_failed_listing_is_not_snapshotted_as_nothing_exempt(self):
+        """A PowerShell timeout must not be recorded as "no exemptions existed":
+        restore() would then revoke the ones the user had before ProxyForce."""
+        appcontainer._ps = lambda *a, **k: "<command failed: timed out>"
+        self._stub_cni()
+        self.assertEqual(appcontainer.exempt_installed(), (0, 0))
+        self.assertIsNone(appcontainer._read_backup())
+        self.assertEqual(self._cni_calls, [])
+
     def test_failed_add_does_not_count_as_added(self):
         """A real failure (e.g. non-elevation) surfaces as a non-zero exit code
         — confirmed against the real tool — and must not be counted as added."""
@@ -259,6 +268,16 @@ class RestoreTests(unittest.TestCase):
         self.assertIn("microsoft.windowsstore_8wekyb3d8bbwe", call[2])
         self.assertNotIn("preexisting.app_abc", call[2])
         self.assertIsNone(appcontainer._read_backup())
+
+    def test_a_failed_listing_keeps_the_record_for_the_next_stop(self):
+        """If the current list cannot be read, nothing can be revoked — and the
+        snapshot must survive, or ~120 exemptions stay forever with no record."""
+        appcontainer._write_backup(["preexisting.app_abc"])
+        appcontainer._ps = lambda *a, **k: "<command failed: timed out>"
+        self._stub_cni()
+        self.assertFalse(appcontainer.restore())
+        self.assertEqual(self._cni_calls, [])
+        self.assertEqual(appcontainer._read_backup(), ["preexisting.app_abc"])
 
     def test_nothing_added_skips_delete_but_still_clears_backup(self):
         appcontainer._write_backup(["preexisting.app_abc"])

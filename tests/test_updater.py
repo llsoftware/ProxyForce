@@ -262,8 +262,15 @@ class TestApplySwap(unittest.TestCase):
         # _apply_swap itself doesn't call _record_apply_result (only apply_worker
         # does), so this is inert for these tests unless a test calls it directly.
         updater._record_apply_result = lambda *_a, **_k: None
+        # A rollback calls _free_install_dir, which runs a REAL
+        # `taskkill /F /IM sing-box.exe`. On a machine whose internet depends on a
+        # running ProxyForce, an elevated test run would cut it off. Never let a
+        # test reach it.
+        self._real_free = updater._free_install_dir
+        updater._free_install_dir = lambda target, timeout=30.0: True
 
     def tearDown(self):
+        updater._free_install_dir = self._real_free
         updater._spawn = self._real_spawn
         updater.update_dir = self._real_update_dir
         updater._HEALTH_CHECKS = self._real_checks
@@ -468,6 +475,187 @@ class TestApplySwap(unittest.TestCase):
             os.path.join(self._install, "_internal", "singbox", "sing-box.exe")))
         self.assertFalse(os.path.isdir(backup_path))
 
+    def _ready_spawn(self):
+        ready_path = os.path.join(self._root, "ready")
+
+        def fake_spawn(exe, relaunch):
+            with open(ready_path, "w") as f:
+                f.write("ok")
+            return _FakeProc(alive=True)
+        return fake_spawn
+
+    def test_leftover_old_folder_never_replaces_a_working_install(self):
+        """Regression: a `.old` left by an earlier update that cannot be deleted
+        made the rename of the live install fail; the handler then took that stale
+        folder for the backup it had just made and "rolled back" to it — deleting
+        the intact install and leaving no runnable exe."""
+        stale = self._install + ".old"
+        os.makedirs(stale)
+        with open(os.path.join(stale, "junk.bin"), "wb") as f:
+            f.write(b"STALE")
+        real_rmtree = updater.shutil.rmtree
+
+        def stuck_rmtree(path, *a, **k):
+            if os.path.abspath(path) == os.path.abspath(stale):
+                if k.get("ignore_errors") or (a and a[0]):
+                    return
+                raise PermissionError("simulated handle on the stale .old")
+            return real_rmtree(path, *a, **k)
+
+        updater.shutil.rmtree = stuck_rmtree
+        updater._spawn = self._ready_spawn()
+        real_sleep = time.sleep
+        time.sleep = lambda *_a, **_k: None
+        try:
+            ok = updater._apply_swap(self._staged, self._install, "--minimized")
+        finally:
+            updater.shutil.rmtree = real_rmtree
+            time.sleep = real_sleep
+        # The update goes through on a differently named backup...
+        self.assertTrue(ok)
+        self.assertEqual(self._marker(), b"NEW")
+        self.assertTrue(os.path.isfile(os.path.join(self._install, "ProxyForce.exe")))
+        # ...and the stale folder's stray file is moved in rather than restored
+        # OVER the install.
+        self.assertTrue(os.path.isfile(os.path.join(self._install, "junk.bin")))
+
+    def test_failed_move_aside_keeps_the_current_build(self):
+        """If the live install cannot be moved aside at all, nothing was changed:
+        the old build must be left exactly as it is and relaunched — never
+        'rolled back' from whatever folder happens to carry the backup name."""
+        real_rename = os.rename
+        spawned = []
+
+        def never(src, dst):
+            if os.path.abspath(src) == os.path.abspath(self._install):
+                raise PermissionError("simulated lock on the install folder")
+            real_rename(src, dst)
+
+        os.rename = never
+        updater._spawn = lambda exe, relaunch: spawned.append(exe) or _FakeProc(alive=True)
+        real_sleep = time.sleep
+        time.sleep = lambda *_a, **_k: None
+        try:
+            ok = updater._apply_swap(self._staged, self._install, "--minimized")
+        finally:
+            os.rename = real_rename
+            time.sleep = real_sleep
+        self.assertFalse(ok)
+        self.assertEqual(self._marker(), b"OLD")
+        self.assertEqual(spawned, [os.path.join(self._install, "ProxyForce.exe")])
+
+    def test_files_that_are_not_proxyforce_survive_the_update(self):
+        """The zip may have been extracted into a folder the user keeps other
+        things in. The swap moves the WHOLE folder aside, so those must be moved
+        back before the backup is deleted."""
+        os.makedirs(os.path.join(self._install, "my-notes"))
+        with open(os.path.join(self._install, "my-notes", "a.txt"), "wb") as f:
+            f.write(b"MINE")
+        with open(os.path.join(self._install, "corporate.pem"), "wb") as f:
+            f.write(b"PEM")
+        updater._spawn = self._ready_spawn()
+        ok = updater._apply_swap(self._staged, self._install, "--minimized")
+        self.assertTrue(ok)
+        self.assertEqual(self._marker(), b"NEW")
+        with open(os.path.join(self._install, "my-notes", "a.txt"), "rb") as f:
+            self.assertEqual(f.read(), b"MINE")
+        self.assertTrue(os.path.isfile(os.path.join(self._install, "corporate.pem")))
+        self.assertFalse(os.path.isdir(self._install + ".old"))
+
+    def test_foreign_files_survive_a_rollback_too(self):
+        os.makedirs(os.path.join(self._install, "my-notes"))
+        with open(os.path.join(self._install, "my-notes", "a.txt"), "wb") as f:
+            f.write(b"MINE")
+        updater._spawn = lambda exe, relaunch: _FakeProc(alive=False)   # new build dies
+        ok = updater._apply_swap(self._staged, self._install, "--minimized")
+        self.assertFalse(ok)
+        self.assertEqual(self._marker(), b"OLD")
+        self.assertTrue(os.path.isfile(os.path.join(self._install, "my-notes", "a.txt")))
+
+    def test_a_site_ca_inside_the_install_is_carried_into_the_new_build(self):
+        """_internal/ca/corporate-ca.pem is a documented drop-in location that no
+        release ships. It must be in place BEFORE the new build is relaunched, since
+        that build reconnects (and needs the CA) straight away."""
+        ca_dir = os.path.join(self._install, "_internal", "ca")
+        os.makedirs(ca_dir)
+        with open(os.path.join(ca_dir, "corporate-ca.pem"), "wb") as f:
+            f.write(b"SITE-CA")
+        seen = {}
+        ready = self._ready_spawn()
+
+        def spawn(exe, relaunch):
+            seen["ca"] = os.path.isfile(
+                os.path.join(self._install, "_internal", "ca", "corporate-ca.pem"))
+            return ready(exe, relaunch)
+
+        updater._spawn = spawn
+        ok = updater._apply_swap(self._staged, self._install, "--minimized")
+        self.assertTrue(ok)
+        self.assertTrue(seen["ca"])
+        self.assertEqual(self._marker(), b"NEW")
+    def test_the_working_install_is_untouched_while_the_new_one_is_built(self):
+        """The slow copy must happen BESIDE the install. Copying into it after
+        moving the old build away left the machine, for the length of the copy,
+        with nothing a logon task could start — and a power cut then left it
+        that way for good."""
+        real_copytree = updater.shutil.copytree
+        seen = {}
+
+        # *args: shutil's own recursion into sub-folders goes through this
+        # name too, with positional arguments.
+        def watching_copytree(src, dst, *args, **kwargs):
+            if os.path.abspath(src) == os.path.abspath(self._staged):
+                seen["dst"] = os.path.abspath(dst)
+                seen["install_intact"] = (
+                    self._marker() == b"OLD"
+                    and os.path.isfile(os.path.join(self._install, "ProxyForce.exe")))
+                seen["old_exists"] = os.path.isdir(self._install + ".old")
+            return real_copytree(src, dst, *args, **kwargs)
+
+        updater.shutil.copytree = watching_copytree
+        updater._spawn = self._ready_spawn()
+        try:
+            ok = updater._apply_swap(self._staged, self._install, "--minimized")
+        finally:
+            updater.shutil.copytree = real_copytree
+        self.assertTrue(ok)
+        self.assertEqual(seen["dst"], os.path.abspath(self._install + ".new"))
+        self.assertTrue(seen["install_intact"])
+        self.assertFalse(seen["old_exists"])
+        self.assertEqual(self._marker(), b"NEW")
+        self.assertFalse(os.path.exists(self._install + ".new"))
+
+    def test_a_failed_copy_leaves_no_half_built_folder_behind(self):
+        real_copytree = updater.shutil.copytree
+
+        def broken(src, dst, *args, **kwargs):
+            real_copytree(src, dst, *args, **kwargs)
+            raise PermissionError("simulated AV lock")
+
+        updater.shutil.copytree = broken
+        updater._spawn = lambda exe, relaunch: _FakeProc(alive=True)
+        real_sleep = time.sleep
+        time.sleep = lambda *_a, **_k: None
+        try:
+            ok = updater._apply_swap(self._staged, self._install, "--minimized")
+        finally:
+            updater.shutil.copytree = real_copytree
+            time.sleep = real_sleep
+        self.assertFalse(ok)
+        self.assertEqual(self._marker(), b"OLD")
+        self.assertFalse(os.path.exists(self._install + ".new"))
+        self.assertFalse(os.path.exists(self._install + ".old"))
+
+    def test_a_leftover_new_folder_from_an_interrupted_attempt_is_replaced(self):
+        stale = self._install + ".new"
+        os.makedirs(os.path.join(stale, "_internal"))
+        with open(os.path.join(stale, "_internal", "stale.dll"), "wb") as f:
+            f.write(b"STALE")
+        updater._spawn = self._ready_spawn()
+        ok = updater._apply_swap(self._staged, self._install, "--minimized")
+        self.assertTrue(ok)
+        self.assertFalse(os.path.exists(
+            os.path.join(self._install, "_internal", "stale.dll")))
 
 class TestArgParse(unittest.TestCase):
     def test_apply_kv(self):
@@ -506,6 +694,46 @@ class TestApplyWorkerFreesDir(unittest.TestCase):
          updater._apply_swap, updater._applog,
          updater._validate_apply_transaction, updater._record_apply_result,
          time.sleep) = self._orig
+
+    def _rejected(self, recorded, argv_target):
+        spawned = []
+        real_spawn, real_recorded = updater._spawn, updater._recorded_target
+        updater._validate_apply_transaction = lambda staged, target, token: False
+        updater._recorded_target = lambda staged: recorded
+        updater._spawn = lambda exe, relaunch: spawned.append(exe)
+        try:
+            ok = updater.apply_worker(
+                ["--apply-update", "--target", argv_target, "--wait-pid", "42",
+                 "--apply-token", "a" * 64])
+        finally:
+            updater._spawn, updater._recorded_target = real_spawn, real_recorded
+        self.assertFalse(ok)
+        self.assertNotIn(("swap", argv_target), self.calls)
+        return spawned
+
+    def _fake_install(self, name):
+        d = os.path.join(tempfile.mkdtemp(prefix="pf_rej_"), name)
+        os.makedirs(d)
+        with open(os.path.join(d, "ProxyForce.exe"), "wb") as f:
+            f.write(b"MZ")
+        return d
+
+    def test_a_rejected_apply_brings_the_installed_build_back(self):
+        """The GUI quits before the worker runs. A worker that then refuses the
+        transaction used to just exit — no ProxyForce until the next logon."""
+        home = self._fake_install("ProxyForce")
+        spawned = self._rejected(recorded=home, argv_target=home)
+        self.assertEqual(spawned, [os.path.join(home, "ProxyForce.exe")])
+
+    def test_a_rejected_apply_never_starts_what_the_command_line_names(self):
+        """--target is the very thing that failed validation, and the worker is
+        elevated: it must not run a 'ProxyForce.exe' from a folder of the
+        caller's choosing."""
+        planted = self._fake_install("evil")
+        self.assertEqual(self._rejected(recorded=None, argv_target=planted), [])
+        home = self._fake_install("ProxyForce")
+        spawned = self._rejected(recorded=home, argv_target=planted)
+        self.assertEqual(spawned, [os.path.join(home, "ProxyForce.exe")])
 
     def test_frees_dir_between_wait_and_swap(self):
         updater.apply_worker(

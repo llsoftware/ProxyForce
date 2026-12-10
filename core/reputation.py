@@ -109,6 +109,13 @@ _VT_IDLE_WAIT = 5.0     # backstop when the backlog is empty; _vt_wake is the
                         # normal path, so this only covers a missed signal
 
 _FEED_CHECK_INTERVAL = 900      # how often to consider refreshing the feeds
+# A blocked host stops connecting, so nothing ever asks about it again: these
+# are how often the scanner goes back to the hosts it condemned on its own
+# initiative, and how long a blocked host may sit on an unfinished second
+# opinion before every source is asked afresh.
+_RECHECK_INTERVAL = 600
+_BLOCK_RECHECK = 6 * 3600
+_MAX_SITES = 20000              # bound the in-memory Sites table on long runs
 _CACHE_FLUSH_INTERVAL = 30      # coalesce cache writes rather than one per host
 _MAX_CACHE_ENTRIES = 50000      # bound the on-disk cache on very long runs
 
@@ -305,6 +312,9 @@ class Verdict(object):
         return f"<Verdict {self.host} {self.status} via {self.source}>"
 
 
+_MAX_CONN_IDS = 64
+
+
 class SiteRecord(object):
     """What the Sites view shows for one host. Populated whether or not scanning
     is enabled — the list of sites you connected to is useful on its own."""
@@ -320,7 +330,9 @@ class SiteRecord(object):
         self.route = ""
         self.verdict = None
         self.pending = False
-        self.conn_ids = set()
+        # Recent connection ids only. One was added per connection and never
+        # removed — tens of thousands of strings a day on a machine left running.
+        self.conn_ids = deque(maxlen=_MAX_CONN_IDS)
 
     @property
     def status(self) -> str:
@@ -393,7 +405,13 @@ class ReputationScanner(object):
         self._inflight = set()      # hosts queued or being looked up
         self._pending = deque()     # fast path: feeds + Safe Browsing
         self._vt_backlog = deque()  # VirusTotal backfill, oldest first
+        self._vt_queued = set()     # what is in the backlog (no duplicates)
         self._vt_done = set()       # hosts VirusTotal has already answered on
+        # Hosts being asked about AGAIN after a "malicious" verdict lapsed. The
+        # answers of this round replace the old marks instead of joining them,
+        # so that "every source has looked and none objects" means now.
+        self._fresh = set()
+        self._feed_errors = {}      # what was last logged, to log changes only
 
         self._feeds = LocalFeedProvider()
         self._gsb = SafeBrowsingProvider()
@@ -424,7 +442,7 @@ class ReputationScanner(object):
         self._load_cache()
         self._load_quota()
         self._stop.clear()
-        for target in (self._fast_loop, self._vt_loop):
+        for target in (self._fast_loop, self._vt_loop, self._feed_loop):
             t = threading.Thread(target=target, daemon=True)
             t.start()
             self._threads.append(t)
@@ -473,6 +491,8 @@ class ReputationScanner(object):
         with self._lock:
             record = self._sites.get(key)
             if record is None:
+                if len(self._sites) >= _MAX_SITES:
+                    self._evict_sites()
                 record = SiteRecord(key)
                 self._sites[key] = record
             record.conns += 1
@@ -480,12 +500,23 @@ class ReputationScanner(object):
             if route:
                 record.route = route
             if conn_id:
-                record.conn_ids.add(conn_id)
+                record.conn_ids.append(conn_id)
 
             queued = self._consider(key, record)
         self._emit(record)
         if queued:
             self._wake.set()
+
+    def _evict_sites(self):
+        """Drop the tenth of the Sites table that was seen longest ago. Caller
+        holds the lock. Flagged, overridden and in-flight hosts stay: those are
+        the rows somebody may still need to act on."""
+        spare = [r for r in self._sites.values()
+                 if not r.pending and r.host not in self._inflight
+                 and r.status not in (MALICIOUS, ALLOWED)]
+        spare.sort(key=lambda r: r.last_seen)
+        for r in spare[:max(1, _MAX_SITES // 10)]:
+            self._sites.pop(r.host, None)
 
     def _consider(self, key, record) -> bool:
         """Decide whether this host needs a lookup. Caller holds the lock.
@@ -517,10 +548,100 @@ class ReputationScanner(object):
                 record.verdict = cached
                 record.pending = False
             return False
+        if cached is not None and cached.status == MALICIOUS:
+            self._begin_recheck(key)
         self._inflight.add(key)
         record.pending = True
         self._pending.append(key)
         return True
+
+    def _begin_recheck(self, key):
+        """A condemned host is about to be asked about again. Caller holds the
+        lock. Every source answers afresh — including VirusTotal, which is
+        otherwise asked about a host only once."""
+        self._fresh.add(key)
+        self._vt_done.discard(key)
+
+    def _requeue_lapsed(self, cfg=None):
+        """Go back to the hosts this scanner condemned.
+
+        A verdict is only ever refreshed when its host connects again — and a
+        blocked host cannot: DNS answers NXDOMAIN and the route rejects. So a
+        block, once made, was permanent: the site was cleaned up, the feed
+        dropped it a day later, and it stayed unreachable until somebody found
+        the row and cleared it by hand. This asks again, on a timer, about
+        every host that is flagged or on the block list and whose verdict has
+        run out. Whether the block is then lifted is may_unblock()'s decision."""
+        cfg = self._cfg() if cfg is None else cfg
+        if not cfg.get("rep_scan"):
+            return 0
+        blocked = {normalize_override(b) for b in (cfg.get("rep_blocklist") or [])}
+        blocked.discard("")
+        now = time.time()
+        queued = 0
+        with self._lock:
+            hosts = set(blocked)
+            hosts.update(h for h, r in self._sites.items()
+                         if r.verdict is not None and r.verdict.status == MALICIOUS)
+            for host in sorted(hosts):
+                if host in self._inflight or not normalize_host(host):
+                    continue
+                if allowlist_match(host, cfg.get("rep_allowlist")):
+                    continue
+                record = self._sites.get(host)
+                verdict = self._cache.get(host)
+                if verdict is None and record is not None:
+                    verdict = record.verdict
+                if verdict is not None and not verdict.expired:
+                    # Still standing. One exception: a blocked host that the
+                    # sources no longer condemn but that could not be released
+                    # (a second opinion never arrived) is asked about in full
+                    # again, rather than sitting out a 30-day "clean".
+                    if not (host in blocked and verdict.status != MALICIOUS
+                            and now - verdict.checked_at >= _BLOCK_RECHECK):
+                        continue
+                if record is None:
+                    record = SiteRecord(host)
+                    record.first_seen = record.last_seen = 0.0
+                    record.route = "blocked"
+                    self._sites[host] = record
+                self._begin_recheck(host)
+                self._inflight.add(host)
+                self._pending.append(host)
+                queued += 1
+        if queued:
+            self._wake.set()
+        return queued
+
+    def may_unblock(self, host) -> bool:
+        """True when a block on `host` no longer has anything behind it: every
+        source that is switched on has looked at it in the current round, and
+        none of them lists it.
+
+        Deliberately strict. "Could not be reached", "has not answered yet" and
+        "nobody could answer" all leave the block where it is — a block is only
+        lifted on evidence, never on the absence of it."""
+        key = normalize_override(host) or str(host or "").strip().lower()
+        cfg = self._cfg()
+        with self._lock:
+            verdict = self._cache.get(key)
+            if verdict is None or verdict.expired:
+                return False
+            if verdict.status not in (CLEAN, UNKNOWN):
+                return False
+            if key in self._inflight or key in self._fresh:
+                return False
+            marks = verdict.checks
+            if MALICIOUS in marks.values():
+                return False
+            asked = 0
+            for provider in (self._feeds, self._gsb, self._vt):
+                if not provider.available(cfg):
+                    continue
+                if marks.get(provider.name) not in (CLEAN, UNKNOWN):
+                    return False
+                asked += 1
+            return asked > 0
 
     def _allow(self, key, record, entry):
         """Put a host into the overridden state and take it out of the queues.
@@ -607,8 +728,11 @@ class ReputationScanner(object):
                     # The verdict that put it on the list has aged out of the
                     # cache; the list itself is what is left of it, and it is
                     # honest about being that rather than naming a source.
+                    # Already lapsed, so the next re-check pass asks about
+                    # it instead of trusting a verdict nobody can produce.
                     verdict = Verdict(key, MALICIOUS, "block list",
-                                      "blocked in an earlier session")
+                                      "blocked in an earlier session",
+                                      expires_at=time.time())
                 record.verdict = verdict
                 self._sites[key] = record
                 touched.append(record)
@@ -623,19 +747,49 @@ class ReputationScanner(object):
             return {}
 
     # ── fast path: feeds + Safe Browsing ─────────────────────────────────────
+    def _feed_loop(self):
+        """Keep the feeds current. On its own thread: a feed that does not
+        answer takes a minute to time out, and that minute used to be spent on
+        the thread every lookup waits behind."""
+        while not self._stop.is_set():
+            cfg = self._cfg()
+            if cfg.get("rep_scan"):
+                try:
+                    self._refresh_feeds(cfg)
+                except Exception:
+                    pass
+            self._stop.wait(_FEED_CHECK_INTERVAL)
+
+    def _refresh_feeds(self, cfg):
+        count = self._feeds.refresh(cfg)
+        if count:
+            self._log(f"Reputation feeds loaded: {count:,} known-bad hosts.",
+                      "debug")
+        errors = getattr(self._feeds, "errors", dict)() or {}
+        # Said once per change, not every 15 minutes — but said: a feed that
+        # stopped refreshing used to be indistinguishable from one that works.
+        for name in sorted(set(errors) | set(self._feed_errors)):
+            now_err, was = errors.get(name), self._feed_errors.get(name)
+            if now_err and now_err != was:
+                self._log(f"Reputation feed '{name}' could not be refreshed: "
+                          f"{now_err}", "warning")
+            elif was and not now_err:
+                self._log(f"Reputation feed '{name}' is refreshing again.", "info")
+        self._feed_errors = dict(errors)
+        if errors and self._feeds.available(cfg):
+            self._mark(self._feeds.name, limited="; ".join(
+                f"{n}: {e}" for n, e in sorted(errors.items())))
+
     def _fast_loop(self):
-        last_feed_check = 0.0
+        last_recheck = time.time() - _RECHECK_INTERVAL + 20
         last_flush = time.time()
         while not self._stop.is_set():
             cfg = self._cfg()
             now = time.time()
-            if cfg.get("rep_scan") and now - last_feed_check >= _FEED_CHECK_INTERVAL:
-                last_feed_check = now
+            if cfg.get("rep_scan") and now - last_recheck >= _RECHECK_INTERVAL:
+                last_recheck = now
                 try:
-                    count = self._feeds.refresh(cfg)
-                    if count:
-                        self._log(f"Reputation feeds loaded: {count:,} known-bad hosts.",
-                                  "debug")
+                    self._requeue_lapsed(cfg)
                 except Exception:
                     pass
 
@@ -647,7 +801,12 @@ class ReputationScanner(object):
                     self._requeue(batch)
                     self._stop.wait(_VT_BACKOFF)
                 except Exception as e:
-                    self._fail_batch(batch, str(e))
+                    # Only the hosts still waiting: _scan_batch has already
+                    # recorded whatever an earlier tier established, and an
+                    # ERROR written over a feed's "malicious" un-flags the host.
+                    with self._lock:
+                        left = [h for h in batch if h in self._inflight]
+                    self._fail_batch(left, str(e))
             else:
                 self._wake.wait(_BATCH_WAIT)
                 self._wake.clear()
@@ -681,6 +840,7 @@ class ReputationScanner(object):
     def _scan_batch(self, batch, cfg):
         remaining = list(batch)
         results = {}        # host -> (status, detail, ttl, source)
+        pages = {}          # host -> feed that lists a page on it (see tier 0)
         # host -> {provider: status}: who has actually looked at this host, for
         # the per-source marks in the Sites table. A tier that is switched off,
         # has no key, or failed leaves no mark — which is the useful part.
@@ -694,13 +854,36 @@ class ReputationScanner(object):
                 for host, value in hits.items():
                     status, detail, ttl = _unpack(value)
                     results[host] = (status, detail, ttl, self._feeds.name)
+                # A feed that lists one PAGE of a host has not said the host is
+                # bad — and the host is all that can be blocked. On a site its
+                # owner controls that is the same thing; on a service thousands
+                # of people publish to, it takes the whole service away over
+                # one stranger's link. So it is a question for a second source
+                # (which judges the host), and it condemns on its own only when
+                # there is no second source to ask.
+                lister = getattr(self._feeds, "page_listed", None)
+                second = self._gsb.available(cfg) or self._vt.available(cfg)
+                for host in (asked if lister else ()):
+                    if host in hits:
+                        continue
+                    feed = lister(host)
+                    if not feed:
+                        continue
+                    if second:
+                        pages[host] = feed
+                    else:
+                        hits[host] = True
+                        results[host] = (
+                            MALICIOUS, f"a page on this site is listed in {feed}",
+                            None, self._feeds.name)
                 # Not being listed is not a clean bill of health (the feeds only
                 # answer about known-bad hosts) but it is a check that happened,
                 # so it earns the mark. The verdict column still says what is
                 # actually known about the host.
                 for host in asked:
                     checks.setdefault(host, {})[self._feeds.name] = (
-                        MALICIOUS if host in hits else CLEAN)
+                        MALICIOUS if host in hits
+                        else UNKNOWN if host in pages else CLEAN)
                 self._mark(self._feeds.name, ok=True, hosts=len(remaining),
                            entries=self._feeds.entry_count(),
                            refreshed=self._feeds.last_refresh())
@@ -727,9 +910,11 @@ class ReputationScanner(object):
                            calls=requests)
             except RateLimited:
                 self._mark(self._gsb.name, limited="daily quota exceeded")
+                self._commit(results, checks)
                 raise
             except Exception as e:
                 self._mark(self._gsb.name, error=str(e))
+                self._commit(results, checks)
                 raise
             remaining = [h for h in remaining if h not in results]
 
@@ -739,8 +924,25 @@ class ReputationScanner(object):
             results[host] = (UNKNOWN, "no reputation source could answer",
                              None, "scanner")
 
+        # A page listing nobody else backed up: said, but not acted on. Short
+        # lived (the UNKNOWN lifetime), so it is asked again within the hour.
+        for host, feed in pages.items():
+            if results.get(host, (None,))[0] != MALICIOUS:
+                results[host] = (
+                    UNKNOWN, f"one page on this site is listed in {feed}; "
+                             f"the site as a whole is not", None, self._feeds.name)
+                with self._lock:
+                    prior = self._cache.get(host)
+                    said = prior is not None and prior.detail == results[host][1]
+                if not said:
+                    self._log(f"{host}: {results[host][1]} listed by any other "
+                              f"source — not blocked.", "warning")
+
+        vt_on = self._vt.available(cfg)
         for host, (status, detail, ttl, source) in results.items():
             expires = time.time() + ttl if ttl else None
+            with self._lock:
+                rechecked = host in self._fresh
             self._record(host, Verdict(host, status, source, detail,
                                        expires_at=expires,
                                        checks=checks.get(host)))
@@ -748,11 +950,43 @@ class ReputationScanner(object):
             # already condemned. It cannot keep up with live traffic at 4/min, so
             # it drains in its own time, oldest first. Spending a 500/day budget
             # re-confirming a host the feeds already condemned is waste.
-            if status != MALICIOUS and self._vt.available(cfg):
-                with self._lock:
-                    if host not in self._vt_done:
-                        self._vt_backlog.append(host)
-                        self._vt_wake.set()
+            if status != MALICIOUS and vt_on:
+                # Ahead of the queue when something is waiting on the answer:
+                # a page listing to confirm, or a block that may be lifted.
+                self._queue_vt(host, front=(host in pages or rechecked))
+
+    def _queue_vt(self, host, front=False):
+        """Add a host to the VirusTotal backlog, once. It used to be appended on
+        every re-scan while VirusTotal was behind, so the backlog grew by a copy
+        per hour per host for as long as the daily cap held it up."""
+        with self._lock:
+            if host in self._vt_done:
+                return
+            if host in self._vt_queued:
+                if front:
+                    try:
+                        self._vt_backlog.remove(host)
+                    except ValueError:
+                        pass
+                    self._vt_backlog.appendleft(host)
+                return
+            self._vt_queued.add(host)
+            if front:
+                self._vt_backlog.appendleft(host)
+            else:
+                self._vt_backlog.append(host)
+        self._vt_wake.set()
+
+    def _commit(self, results, checks):
+        """Record what the tiers so far have established, before a later tier's
+        failure aborts the batch. Without this a Safe Browsing outage (bad or
+        exhausted key, the proxy refusing its host) discarded every detection
+        the local feeds had just made in the same batch — the host showed
+        "error" or "checking" and was never flagged or blocked."""
+        for host, (status, detail, ttl, source) in results.items():
+            self._record(host, Verdict(host, status, source, detail,
+                                       expires_at=time.time() + ttl if ttl else None,
+                                       checks=checks.get(host)))
 
     # ── backfill: VirusTotal ─────────────────────────────────────────────────
     def _vt_loop(self):
@@ -774,6 +1008,7 @@ class ReputationScanner(object):
                            limited=f"daily cap reached ({_VT_DAILY_CAP})")
                 with self._lock:
                     self._vt_backlog.appendleft(host)
+                    self._vt_queued.add(host)
                 self._stop.wait(60)
                 continue
             try:
@@ -784,6 +1019,7 @@ class ReputationScanner(object):
                 self._mark(self._vt.name, limited="rate limited (429), backing off")
                 with self._lock:
                     self._vt_backlog.appendleft(host)
+                    self._vt_queued.add(host)
                 self._stop.wait(_VT_BACKOFF)
                 continue
             except Exception as e:
@@ -814,6 +1050,7 @@ class ReputationScanner(object):
         with self._lock:
             while self._vt_backlog:
                 host = self._vt_backlog.popleft()
+                self._vt_queued.discard(host)
                 cached = self._cache.get(host)
                 if cached is not None and cached.status == ALLOWED:
                     continue    # overridden since it queued; 500/day is scarce
@@ -887,10 +1124,30 @@ class ReputationScanner(object):
                 # clearing a false positive is worth nothing if the verdict
                 # already on its way quietly puts it back.
                 self._inflight.discard(host)
+                self._fresh.discard(host)
                 return
-            if prior is not None and prior.checks:
+            fresh = host in self._fresh
+            self._fresh.discard(host)
+            if prior is None and fresh:
+                known = self._sites.get(host)
+                prior = known.verdict if known is not None else None
+            if (fresh and prior is not None and prior.status == MALICIOUS
+                    and verdict.status in (ERROR, UNKNOWN)
+                    and not verdict.checks):
+                # Asked again about a condemned host and nobody could answer
+                # (no source left a mark: all failed, or none is switched on).
+                # That is not an answer: the verdict stands, and is asked about
+                # again shortly.
+                prior.expires_at = time.time() + _TTL[ERROR]
+                self._inflight.discard(host)
+                record = self._sites.get(host)
+                if record is not None:
+                    record.pending = False
+                return
+            if prior is not None and prior.checks and not fresh:
                 # Keep the marks the earlier tiers earned: this verdict may be
-                # VirusTotal's, arriving minutes after the rest.
+                # VirusTotal's, arriving minutes after the rest. Not on a
+                # re-check: there the old marks are exactly what is in question.
                 merged = dict(prior.checks)
                 merged.update(verdict.checks)
                 verdict.checks = merged
@@ -970,6 +1227,8 @@ class ReputationScanner(object):
             feeds.extra["entries"] = self._feeds.entry_count()
             feeds.extra["refreshed"] = self._feeds.last_refresh()
             feeds.extra["sources"] = self._feeds.sources()
+            feed_errors = getattr(self._feeds, "errors", dict)() or {}
+            feeds.extra["errors"] = feed_errors
 
             # Daily API budgets, for the meters on the Scanning tab. Both
             # are reported whatever the provider's state: what a key has spent
@@ -1006,10 +1265,13 @@ class ReputationScanner(object):
                     st.detail = "waiting for a new site"
                 # A feed that has not refreshed within its TTL is still matching,
                 # just against ageing data — worth showing as rationed, not OK.
-                if (provider is self._feeds and st.state == P_OK
-                        and any(stale for _n, _t, stale in self._feeds.sources())):
+                if (provider is self._feeds and st.state in (P_OK, P_LIMITED)
+                        and (feed_errors or any(
+                            stale for _n, _t, stale in self._feeds.sources()))):
                     st.state = P_LIMITED
-                    st.detail = "feed data is stale"
+                    st.detail = ("; ".join(f"{n}: {e}" for n, e
+                                           in sorted(feed_errors.items()))
+                                 or "feed data is stale")
                 if (provider is self._vt and st.state in (P_OK, P_IDLE)
                         and used >= _VT_DAILY_CAP):
                     st.state = P_LIMITED
@@ -1124,6 +1386,12 @@ class ReputationScanner(object):
                 items = items[:_MAX_CACHE_ENTRIES]
             payload = {"hosts": {h: v.to_dict() for h, v in items}}
             self._cache_dirty = False
+            # The same sweep for memory: a lapsed verdict is never served again
+            # (the host is looked up afresh), so keeping it only grows the dict.
+            # A lapsed "malicious" stays — it is what a re-check starts from.
+            for h in [h for h, v in self._cache.items()
+                      if v.expires_at <= now and v.status != MALICIOUS]:
+                del self._cache[h]
         _write_json(_cache_path(), payload)
 
     def _load_quota(self):

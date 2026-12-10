@@ -26,8 +26,13 @@ rolled back on the next start — the original is never lost.
 import os
 import json
 import ctypes
+import logging
 import winreg
 import subprocess
+
+from core import takeover_state
+
+_LOG = logging.getLogger("proxyforce.system_proxy")
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -52,16 +57,23 @@ def _backup_path() -> str:
 # ── snapshot / serialize ──────────────────────────────────────────────────────
 
 def _snapshot() -> dict:
-    """Read the current WinINET + WinHTTP proxy config into a JSON-safe dict."""
-    snap = {"wininet": {}, "winhttp": None}
+    """Read the current WinINET + WinHTTP proxy config into a JSON-safe dict.
+
+    A part that cannot be READ is recorded as such, never as "nothing set":
+    "wininet" is None, and "winhttp" is left out of the dict altogether (None
+    there means the value genuinely does not exist). Restoring an unreadable
+    part used to switch the proxy off and delete the real settings."""
+    snap = {"wininet": None}
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INET_SETTINGS) as k:
+            wi = {}
             for name in _INET_VALUES:
                 try:
                     val, typ = winreg.QueryValueEx(k, name)
-                    snap["wininet"][name] = [val, typ]
+                    wi[name] = [val, typ]
                 except FileNotFoundError:
-                    snap["wininet"][name] = None
+                    wi[name] = None
+            snap["wininet"] = wi
     except OSError:
         pass
     try:
@@ -117,42 +129,152 @@ def _disable():
 
 
 def _restore(snap: dict):
-    """Write the snapshotted WinINET + WinHTTP config back verbatim."""
+    """Write a restore PLAN back. Only what is in it is touched: a WinINET value
+    that is left out, or a plan with no "winhttp" key, stays exactly as it is."""
     wi = snap.get("wininet") or {}
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INET_SETTINGS, 0,
-                            winreg.KEY_SET_VALUE) as k:
-            for name in _INET_VALUES:
-                entry = wi.get(name)
-                if entry is None:
-                    if name == "ProxyEnable":
-                        winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, 0)
-                    else:
-                        try:
-                            winreg.DeleteValue(k, name)
-                        except FileNotFoundError:
-                            pass
-                else:
-                    val, typ = entry
-                    winreg.SetValueEx(k, name, 0, typ, val)
-    except OSError:
-        pass
-    wh = snap.get("winhttp")
-    if wh is not None:
+    if wi:
         try:
-            blob_hex, typ = wh
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _WINHTTP_CONN, 0,
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INET_SETTINGS, 0,
                                 winreg.KEY_SET_VALUE) as k:
-                winreg.SetValueEx(k, _WINHTTP_VALUE, 0, typ, bytes.fromhex(blob_hex))
+                for name, entry in wi.items():
+                    if entry is None:
+                        if name == "ProxyEnable":
+                            winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, 0)
+                        else:
+                            try:
+                                winreg.DeleteValue(k, name)
+                            except FileNotFoundError:
+                                pass
+                    else:
+                        val, typ = entry
+                        winreg.SetValueEx(k, name, 0, typ, val)
         except OSError:
             pass
-    else:
-        try:
-            subprocess.run(["netsh", "winhttp", "reset", "proxy"],
-                           capture_output=True, creationflags=_NO_WINDOW, timeout=15)
-        except Exception:
-            pass
+    if "winhttp" in snap:
+        wh = snap["winhttp"]
+        if wh is not None:
+            try:
+                blob_hex, typ = wh
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _WINHTTP_CONN, 0,
+                                    winreg.KEY_SET_VALUE) as k:
+                    winreg.SetValueEx(k, _WINHTTP_VALUE, 0, typ, bytes.fromhex(blob_hex))
+            except OSError:
+                pass
+        else:
+            try:
+                subprocess.run(["netsh", "winhttp", "reset", "proxy"],
+                               capture_output=True, creationflags=_NO_WINDOW, timeout=15)
+            except Exception:
+                pass
     _broadcast()
+
+
+# ── deciding what is the original, and what may be put back ───────────────────
+# See core/takeover_state for the reasoning; this is the same three decisions for
+# the proxy settings' own shape.
+
+_SERVER_GROUP = ("ProxyEnable", "ProxyServer", "ProxyOverride")
+
+
+def _val(entry):
+    return entry[0] if entry else None
+
+
+def _blob_mentions(winhttp_entry, server: str) -> bool:
+    """Does a saved WinHTTP settings blob name `server` as its proxy?"""
+    try:
+        return bool(server) and server.encode("ascii") in bytes.fromhex(winhttp_entry[0])
+    except Exception:
+        return False
+
+
+def _fresh_original(current: dict, server: str) -> dict:
+    """The original to record when nothing is saved yet. Settings that already
+    point at `server` — ProxyForce's own listener — are not anybody's choice:
+    they are left over from a run whose saved state was lost. Recording them
+    would make every later Stop "restore" a proxy nothing is listening on, so
+    they are recorded as "no proxy" instead."""
+    original = {}
+    wi = current.get("wininet")
+    if wi is None:
+        original["wininet"] = None
+    else:
+        wi = dict(wi)
+        if server and _val(wi.get("ProxyServer")) == server:
+            _LOG.warning("system proxy already points at ProxyForce (%s) with no "
+                         "saved original — recording 'no proxy' as the original",
+                         server)
+            wi["ProxyEnable"] = [0, winreg.REG_DWORD]
+            wi["ProxyServer"] = None
+            wi["ProxyOverride"] = None
+        original["wininet"] = wi
+    if "winhttp" in current:
+        wh = current["winhttp"]
+        original["winhttp"] = None if (wh and _blob_mentions(wh, server)) else wh
+    return original
+
+
+def _adopt(original: dict, old_applied, current: dict, server: str) -> dict:
+    """Bring a saved original up to date at the start of a new run (the previous
+    one was killed before it could restore). Whatever is live now and is not what
+    ProxyForce wrote was set by someone else since — an administrator, a policy,
+    the user — and is what must come back on Stop."""
+    if not old_applied:
+        return original         # saved by an older version: nothing to compare
+    out = dict(original)
+    wi_o, wi_a, wi_c = (original.get("wininet"), old_applied.get("wininet"),
+                        current.get("wininet"))
+    if wi_o and wi_a and wi_c:
+        wi_new = dict(wi_o)
+        ours = {server, _val(wi_a.get("ProxyServer"))}
+        if any(_val(wi_c.get(n)) != _val(wi_a.get(n))
+               for n in ("ProxyEnable", "ProxyServer")):
+            for n in _SERVER_GROUP:
+                wi_new[n] = wi_c.get(n)
+            if _val(wi_new.get("ProxyServer")) in ours:
+                wi_new["ProxyServer"] = None
+                wi_new["ProxyOverride"] = None
+        if _val(wi_c.get("AutoConfigURL")) != _val(wi_a.get("AutoConfigURL")):
+            wi_new["AutoConfigURL"] = wi_c.get("AutoConfigURL")
+        out["wininet"] = wi_new
+    if ("winhttp" in original and "winhttp" in old_applied and "winhttp" in current
+            and current["winhttp"] != old_applied["winhttp"]
+            and not (current["winhttp"] and _blob_mentions(current["winhttp"], server))):
+        out["winhttp"] = current["winhttp"]
+    return out
+
+
+def _plan_restore(original: dict, applied, current: dict):
+    """(plan, left): what to write back on Stop, and which parts are being left
+    alone because they no longer hold what ProxyForce wrote."""
+    if not applied:
+        return original, []
+    plan, left = {}, []
+    wi_o, wi_a, wi_c = (original.get("wininet"), applied.get("wininet"),
+                        current.get("wininet"))
+    if wi_o:
+        if not wi_a or not wi_c:
+            plan["wininet"] = dict(wi_o)
+        else:
+            part = {}
+            if all(_val(wi_c.get(n)) == _val(wi_a.get(n))
+                   for n in ("ProxyEnable", "ProxyServer")):
+                part.update({n: wi_o[n] for n in _SERVER_GROUP if n in wi_o})
+            else:
+                left.append("proxy server")
+            if _val(wi_c.get("AutoConfigURL")) == _val(wi_a.get("AutoConfigURL")):
+                if "AutoConfigURL" in wi_o:
+                    part["AutoConfigURL"] = wi_o["AutoConfigURL"]
+            else:
+                left.append("automatic configuration script")
+            plan["wininet"] = part
+    if "winhttp" in original:
+        if ("winhttp" in applied and "winhttp" in current
+                and current["winhttp"] != applied["winhttp"]):
+            left.append("WinHTTP proxy")
+        else:
+            plan["winhttp"] = original["winhttp"]
+    return plan, left
 
 
 def _broadcast():
@@ -200,10 +322,11 @@ def take_over() -> str:
     log), or '' if none was set. Crash-safe: if a backup already exists (a prior
     run disabled it and never restored), the existing backup is kept as the true
     original and the proxy is merely re-asserted disabled."""
-    if _read_backup() is None:
-        snap = _snapshot()
-        _write_backup(snap)
-        prev = _wininet_proxy_on(snap)
+    original, _applied = takeover_state.load(_backup_path())
+    if original is None:
+        original = _fresh_original(_snapshot(), "")
+        takeover_state.save(_backup_path(), original, None)
+        prev = _wininet_proxy_on(original)
     else:
         prev = ""   # mid-takeover from a previous run; original already saved
     _disable()
@@ -243,23 +366,42 @@ def point_at(server: str, bypass: str = "") -> str:
     disabling it. Proxy-aware apps then use it over TCP CONNECT and never attempt
     the direct/QUIC path — which is what was breaking the Edge updater. Non-proxy
     apps are still caught by the TUN. Returns the previous proxy string."""
-    if _read_backup() is None:
-        snap = _snapshot()
-        _write_backup(snap)
-        prev = _wininet_proxy_on(snap)
+    current = _snapshot()
+    original, old_applied = takeover_state.load(_backup_path())
+    if original is None:
+        original = _fresh_original(current, server)
+        prev = _wininet_proxy_on(original)
     else:
+        original = _adopt(original, old_applied, current, server)
         prev = ""   # mid-takeover from a previous run; original already saved
+    # Saved BEFORE anything is changed, and it must succeed (raises otherwise):
+    # without the original there is no way back.
+    takeover_state.save(_backup_path(), original, None)
     _set(server, bypass)
+    # Then what was actually written, so Stop can tell "still ours" from "changed
+    # by someone else since". Read back rather than assumed: the WinHTTP half is
+    # produced by netsh.
+    try:
+        takeover_state.save(_backup_path(), original, _snapshot())
+    except OSError:
+        pass                    # the original is already safe on disk
     return prev
 
 
 def restore() -> bool:
-    """Restore the snapshotted system proxy. Idempotent: no backup → no-op.
+    """Put the saved system proxy back — every part of it that still holds what
+    ProxyForce wrote. A part that has been changed since is somebody else's
+    setting now and is left alone. Idempotent: nothing saved → no-op.
     Returns True if a restore was performed."""
-    snap = _read_backup()
-    if snap is None:
+    original, applied = takeover_state.load(_backup_path())
+    if original is None:
+        _clear_backup()
         return False
-    _restore(snap)
+    plan, left = _plan_restore(original, applied, _snapshot())
+    if left:
+        _LOG.info("system proxy: left as found, changed by something else while "
+                  "ProxyForce was connected: %s", ", ".join(left))
+    _restore(plan)
     _clear_backup()
     return True
 

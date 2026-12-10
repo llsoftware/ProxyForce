@@ -13,6 +13,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 
@@ -216,15 +217,15 @@ class LocalFeedParsingTests(unittest.TestCase):
                 "http://evil.example/a/b?c=d\n"
                 "https://Phish.Example:8443/login\n"
                 "not a url\n")
-        hosts = rp.LocalFeedProvider._parse_urllist(text)
-        self.assertEqual(hosts, {"evil.example", "phish.example"})
+        whole, pages = rp.LocalFeedProvider._parse_urllist(text)
+        self.assertEqual(whole | pages, {"evil.example", "phish.example"})
 
 
 class LocalFeedMatchTests(unittest.TestCase):
 
     def setUp(self):
         self.p = rp.LocalFeedProvider()
-        self.p._hosts = {"evil.example", "deep.sub.bad.example"}
+        self.p._by_source = {"test": ({"evil.example", "deep.sub.bad.example"}, set())}
         self.p._loaded = True
 
     def test_exact_host_matches(self):
@@ -292,7 +293,7 @@ class LocalFeedRefreshTests(_PatchCase):
 
     def test_a_failing_feed_does_not_raise_or_wipe_the_old_data(self):
         p = rp.LocalFeedProvider()
-        p._hosts = {"evil.example"}
+        p._by_source = {"test": ({"evil.example"}, set())}
         p._loaded = True
 
         def boom(*_a, **_k):
@@ -306,7 +307,7 @@ class LocalFeedRefreshTests(_PatchCase):
         """A feed that returns nothing is far more likely to be a broken fetch
         than a genuinely empty threat list; keep what we had."""
         p = rp.LocalFeedProvider()
-        p._hosts = {"evil.example"}
+        p._by_source = {"test": ({"evil.example"}, set())}
         p._loaded = True
         rp._download = lambda *_a, **_k: ""
         p.refresh({"rep_feeds": True}, force=True)
@@ -319,6 +320,152 @@ class LocalFeedRefreshTests(_PatchCase):
         rp._download = boom
         p = rp.LocalFeedProvider()
         p.refresh({"rep_feeds": False}, force=True)
+
+
+class PageListingTests(unittest.TestCase):
+    """A URL feed lists pages. Only the host can be blocked — so an entry for
+    one page of a shared service must not be read as "this site is bad"."""
+
+    FEED = ("https://evil.example/\n"
+            "http://also-evil.example\n"
+            "https://sharing.example/p/abc123\n"
+            "https://sharing.example/p/zzz\n"
+            "https://both.example/login.php\n"
+            "https://both.example/\n"
+            "https://query.example/?id=7\n")
+
+    def test_bare_hosts_and_pages_are_told_apart(self):
+        whole, pages = rp.LocalFeedProvider._parse_urllist(self.FEED)
+        self.assertEqual(whole, {"evil.example", "also-evil.example", "both.example"})
+        self.assertEqual(pages, {"sharing.example", "query.example"})
+
+    def test_a_page_listing_is_not_a_hit_on_the_site(self):
+        p = rp.LocalFeedProvider()
+        p._by_source = {"openphish": rp.LocalFeedProvider._parse_urllist(self.FEED)}
+        p._loaded = True
+        out = p.lookup(["evil.example", "sharing.example"], {"rep_feeds": True})
+        self.assertEqual(list(out), ["evil.example"])
+        self.assertEqual(p.page_listed("sharing.example"), "openphish")
+        self.assertIsNone(p.page_listed("evil.example"))
+        self.assertIsNone(p.page_listed("good.example"))
+
+    def test_a_page_listing_does_not_reach_subdomains(self):
+        p = rp.LocalFeedProvider()
+        p._by_source = {"openphish": rp.LocalFeedProvider._parse_urllist(self.FEED)}
+        p._loaded = True
+        self.assertIsNone(p.page_listed("cdn.sharing.example"))
+        self.assertIsNone(p._match("cdn.sharing.example"))
+
+
+class FeedRefreshHonestyTests(_PatchCase):
+    """A feed that stops refreshing used to look exactly like one that works."""
+
+    def setUp(self):
+        super().setUp()
+        self._root = tempfile.mkdtemp(prefix="pf_feed_")
+        self._real_feed_dir = rp._feed_dir
+        rp._feed_dir = lambda: self._root
+
+    def tearDown(self):
+        rp._feed_dir = self._real_feed_dir
+        shutil.rmtree(self._root, ignore_errors=True)
+        super().tearDown()
+
+    def test_a_host_the_feed_dropped_stops_matching(self):
+        """Entries were merged into one set that only grew: a site delisted an
+        hour later stayed 'known bad' until the app was restarted."""
+        texts = ["127.0.0.1 evil.example\n", "127.0.0.1 other.example\n"]
+        rp._download = lambda opener, url, max_bytes=None: (
+            texts[0] if "urlhaus" in url else "https://phish.example/\n")
+        p = rp.LocalFeedProvider()
+        p.refresh({"rep_feeds": True}, force=True)
+        self.assertEqual(p._match("evil.example"), "evil.example")
+        texts[0] = texts[1]
+        p.refresh({"rep_feeds": True}, force=True)
+        self.assertIsNone(p._match("evil.example"))
+        self.assertEqual(p._match("other.example"), "other.example")
+        self.assertEqual(p._match("phish.example"), "phish.example")
+
+    def test_a_failed_download_is_reported_with_its_reason(self):
+        import io
+
+        def gone(opener, url, max_bytes=None):
+            if "urlhaus" in url:
+                raise urllib.error.HTTPError(
+                    url, 410, "Gone", {}, io.BytesIO(
+                        b"410 Gone: exports are no longer available at this URL.\n"
+                        b"more text\n"))
+            return "https://phish.example/\n"
+
+        rp._download = gone
+        p = rp.LocalFeedProvider()
+        p.refresh({"rep_feeds": True}, force=True)
+        errors = p.errors()
+        self.assertEqual(list(errors), ["urlhaus"])
+        self.assertIn("410 Gone", errors["urlhaus"])
+        self.assertIn("no longer available", errors["urlhaus"])
+        self.assertEqual(p._match("phish.example"), "phish.example")
+
+    def test_an_error_clears_when_the_feed_comes_back(self):
+        state = {"fail": True}
+
+        def flaky(opener, url, max_bytes=None):
+            if state["fail"]:
+                raise urllib.error.URLError("offline")
+            return "127.0.0.1 evil.example\n" if "urlhaus" in url else "https://x.example/\n"
+
+        rp._download = flaky
+        p = rp.LocalFeedProvider()
+        p.refresh({"rep_feeds": True}, force=True)
+        self.assertEqual(set(p.errors()), {"urlhaus", "openphish"})
+        state["fail"] = False
+        p.refresh({"rep_feeds": True}, force=True)
+        self.assertEqual(p.errors(), {})
+
+    def test_a_failing_feed_is_not_asked_again_at_once(self):
+        calls = []
+
+        def boom(opener, url, max_bytes=None):
+            calls.append(url)
+            raise urllib.error.URLError("offline")
+
+        rp._download = boom
+        p = rp.LocalFeedProvider()
+        p.refresh({"rep_feeds": True})
+        first = len(calls)
+        p.refresh({"rep_feeds": True})
+        self.assertEqual(first, 2)
+        self.assertEqual(len(calls), first)
+
+    def test_a_copy_too_old_to_act_on_is_not_loaded(self):
+        """The real case: a feed that has not refreshed for seven weeks kept
+        condemning the hosts it listed on its last good day."""
+        path = os.path.join(self._root, "urlhaus.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("127.0.0.1 evil.example\n")
+        old = time.time() - rp._FEED_MAX_AGE - 3600
+        os.utime(path, (old, old))
+
+        def boom(*_a, **_k):
+            raise AssertionError("should not download")
+
+        rp._download = boom
+        p = rp.LocalFeedProvider()
+        p._load_cached()
+        self.assertIsNone(p._match("evil.example"))
+        self.assertIn("too old", p.errors()["urlhaus"])
+
+    def test_a_loaded_copy_is_dropped_once_it_gets_too_old(self):
+        def boom(opener, url, max_bytes=None):
+            raise urllib.error.URLError("offline")
+
+        rp._download = boom
+        p = rp.LocalFeedProvider()
+        p._by_source = {"urlhaus": ({"evil.example"}, set())}
+        p._fetched_at = {"urlhaus": time.time() - rp._FEED_MAX_AGE - 60}
+        p._loaded = True
+        p.refresh({"rep_feeds": True}, force=True)
+        self.assertIsNone(p._match("evil.example"))
 
 
 if __name__ == "__main__":

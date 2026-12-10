@@ -21,6 +21,11 @@ import customtkinter as ctk
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(BASE_DIR, ".."))
 
+from gui import dpi_guard
+
+# Must happen before any window exists: the first DPI query seeds the scale.
+dpi_guard.install(ctk.ScalingTracker)
+
 from core.config_store import (
     load_config, save_config, save_autostart, auth_config_warnings,
     rep_config_warnings, consume_legacy_auto_bypass_flag,
@@ -1523,6 +1528,10 @@ class ScanPanel(ctk.CTkFrame):
         if st["name"] == "feeds":
             entries = extra.get("entries") or 0
             refreshed = extra.get("refreshed") or 0
+            errors = extra.get("errors") or {}
+            failing = [f"{n}: {errors[n]}" for n in sorted(errors)]
+            if not refreshed and failing:
+                return " · ".join(failing)
             if not refreshed:
                 # Downloaded on the first scan cycle, not at startup — saying
                 # "stale" here would read as a fault rather than "not yet".
@@ -1530,9 +1539,11 @@ class ScanPanel(ctk.CTkFrame):
             parts = [f"{entries:,} known-bad hosts",
                      f"refreshed {_ago(refreshed)}"]
             stale = [n for n, _t, is_stale in (extra.get("sources") or [])
-                     if is_stale]
+                     if is_stale and n not in errors]
             if stale:
                 parts.append("stale: " + ", ".join(stale))
+            # Which feed is not refreshing, and what its server said.
+            parts.extend(failing)
             return " · ".join(parts)
         if st["name"] == "safebrowsing":
             # Hosts, not requests: one request carries a whole batch, so the
@@ -1683,6 +1694,16 @@ class SettingsPanel(ctk.CTkScrollableFrame):
             insertbackground=cc("accent"), selectbackground=cc("border"),
             relief="flat", font=("Consolas", 10), height=4, padx=10, pady=8)
         self._bypass_text.pack(fill="x")
+
+        s3h = self._section("WI-FI HOTSPOT")
+        self._check(s3h, "hotspot_share",
+                    "Route Wi-Fi hotspot devices through ProxyForce")
+        self._check(s3h, "hotspot_autostart",
+                    "Turn the Windows mobile hotspot on when ProxyForce connects")
+        self._lbl(s3h, "Phones and other devices on the hotspot are captured "
+                       "and proxied like this PC (the hotspot restarts once when "
+                       "it has to be re-pointed). If the proxy inspects HTTPS, "
+                       "each device must also trust the corporate certificate.")
 
         s3b = self._section("TLS INSPECTION")
         self._check(s3b, "ca_inject",
@@ -2081,7 +2102,9 @@ class ProxyForceApp(ctk.CTk):
         self._scanner.start()
         self._pending_rules = 0      # staged block/unblock changes, see _apply_blocks
         self._flagged_seen = set()   # hosts already alerted on, this session
+        self._blocked_hosts = set()  # the saved block list, for _maybe_lift_block
         self._rep_last_scan_on = bool(load_config().get("rep_scan"))
+        self._rep_last_block_on = bool(load_config().get("rep_block"))
 
         try:
             self._sb_log_pos = (os.path.getsize(SINGBOX_LOG)
@@ -2144,8 +2167,10 @@ class ProxyForceApp(ctk.CTk):
             if self.state() != "normal":
                 return
             believed = self._get_window_scaling()
-            actual = ctk.ScalingTracker.get_window_dpi_scaling(self)
-            if abs(believed - actual) > 0.01:
+            # The unguarded reading: "Windows cannot say" (no monitor) is a
+            # mid-switch too, not a match with the last known scale.
+            actual = dpi_guard.raw(ctk.ScalingTracker, self)
+            if actual <= 0 or believed <= 0 or abs(believed - actual) > 0.01:
                 return              # mid-switch: these are another scale's pixels
             self._pf_size = (round(self.winfo_width() / believed),
                              round(self.winfo_height() / believed))
@@ -2153,6 +2178,8 @@ class ProxyForceApp(ctk.CTk):
             pass
 
     def _set_scaling(self, new_widget_scaling, new_window_scaling):
+        if not (new_widget_scaling > 0 and new_window_scaling > 0):
+            return                  # a scale of 0 is a failed query, never real
         if self._pf_size:
             self._current_width, self._current_height = self._pf_size
         super()._set_scaling(new_widget_scaling, new_window_scaling)
@@ -2208,8 +2235,26 @@ class ProxyForceApp(ctk.CTk):
 
     def report_callback_exception(self, exc, val, tb):
         """A windowed build has no console: without this an error inside any
-        Tk callback is printed to nowhere and the feature just stops working."""
-        _LOG.error("Unhandled error in a UI callback", exc_info=(exc, val, tb))
+        Tk callback is printed to nowhere and the feature just stops working.
+
+        The same error repeating is logged once per 10 s with a count: a fault in
+        an event that fires hundreds of times a second otherwise pushes everything
+        else out of the rotating log within moments."""
+        key = (exc, str(val))
+        now = time.monotonic()
+        seen = self._cb_errors.get(key)
+        if seen is not None and now - seen[0] < 10:
+            seen[1] += 1
+            return
+        skipped = seen[1] if seen is not None else 0
+        if len(self._cb_errors) > 64:
+            self._cb_errors.clear()
+        self._cb_errors[key] = [now, 0]
+        note = f" ({skipped} identical one(s) not logged)" if skipped else ""
+        _LOG.error("Unhandled error in a UI callback%s", note,
+                   exc_info=(exc, val, tb))
+
+    _cb_errors = {}
 
     # ── Icon helpers ──────────────────────────────────────────────────────────
 
@@ -2609,6 +2654,7 @@ class ProxyForceApp(ctk.CTk):
         # would be noise rather than news.
         blocked = self._scanner.note_blocked(cfg.get("rep_blocklist"))
         self._flagged_seen.update(blocked)
+        self._sync_blocked(cfg.get("rep_blocklist"))
         if blocked:
             self._log(f"{len(blocked)} site(s) are blocked. Scanning tab → "
                       f"right-click a row to clear one you believe is wrong.",
@@ -2649,6 +2695,16 @@ class ProxyForceApp(ctk.CTk):
         self._proxy_info_var.set(f"→ {vals['host']}:{vals['port']}{auth_str}")
         self._log("Configuration saved.", "success")
 
+        # Hotspot options apply to the running engine as-is — they do not touch
+        # sing-box's configuration, so they must not cost a reconnect.
+        eng = self._engine
+        if eng is not None:
+            try:
+                eng.set_hotspot_options(vals.get("hotspot_share", True),
+                                        vals.get("hotspot_autostart", False))
+            except Exception:
+                pass
+
         for w in rep_config_warnings(vals):
             self._log(w, "warning")
         # Switching scanning on should check the hosts already seen while it was
@@ -2659,6 +2715,17 @@ class ProxyForceApp(ctk.CTk):
             self._log("Site scanning enabled — checking the sites seen so far.",
                       "info")
         self._rep_last_scan_on = scan_on
+
+        # Switching BLOCKING on has to act on what is already flagged. Those hosts
+        # were alerted on while blocking was off and are remembered as handled, so
+        # without this they stayed reachable until the app was restarted.
+        block_on = bool(vals.get("rep_block"))
+        if block_on and not self._rep_last_block_on:
+            for record in list(self._scanner.sites()):
+                if record.status == rep.MALICIOUS:
+                    self._flagged_seen.discard(record.host)
+                    self._on_site_update(record)
+        self._rep_last_block_on = block_on
 
         # An override deleted by hand here has to put the host back under the
         # scanner, exactly as removing it from the Scanning tab would — the two
@@ -2734,44 +2801,84 @@ class ProxyForceApp(ctk.CTk):
         self._log("Starting ProxyForce engine…", "info")
         self._apply_state("starting")
 
+        gen = self._engine_gen
+
         def work():
-            try:
-                if self._engine is not None:
-                    old = self._engine
-                    self._engine = None
-                    old.stop()
-
-                def on_state(s):
-                    self._queue.put(("state", getattr(s, "value", str(s))))
-
-                def on_stats(st):
-                    self._queue.put(("stats", st))
-
-                def on_log(m, l):
-                    self._queue.put(("log", m, l))
-
-                proxy_cfg    = make_proxy_config(vals)
-                engine       = SingBoxController(proxy_cfg,
-                                                  on_state_change=on_state,
-                                                  on_stats_update=on_stats,
-                                                  on_log=on_log,
-                                                  on_host_seen=self._on_host_seen)
-                self._engine  = engine
-                engine.start()
-            except Exception as e:
-                self._queue.put(("log", f"Failed to start engine: {e}", "error"))
-                self._queue.put(("state", "error"))
+            # One engine operation at a time. start() returns once sing-box is
+            # launched, so holding the lock across it costs a Stop a second or
+            # two — and guarantees that Stop acts on the engine that is starting
+            # rather than finding no engine and doing nothing.
+            with self._engine_lock:
+                self._start_engine_locked(vals, gen)
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _start_engine_locked(self, vals, gen):
+        try:
+            if self._engine is not None:
+                old = self._engine
+                self._engine = None
+                old.stop()
+            if gen != self._engine_gen:
+                # Stop was pressed while the old engine was shutting down.
+                self._queue.put(("state", "stopped"))
+                return
+
+            def on_state(s):
+                self._queue.put(("state", getattr(s, "value", str(s))))
+
+            def on_stats(st):
+                self._queue.put(("stats", st))
+
+            def on_log(m, l):
+                self._queue.put(("log", m, l))
+
+            # The block list belongs to the scanner, and the scanner may have
+            # added to it since `vals` was read — the old engine can take half
+            # a minute to shut down. Starting from the stale copy left a host
+            # that was flagged in that window reachable until the next restart.
+            try:
+                vals = dict(vals)
+                vals["rep_blocklist"] = list(
+                    load_config().get("rep_blocklist") or [])
+            except Exception:
+                pass
+            proxy_cfg    = make_proxy_config(vals)
+            engine       = SingBoxController(proxy_cfg,
+                                              on_state_change=on_state,
+                                              on_stats_update=on_stats,
+                                              on_log=on_log,
+                                              on_host_seen=self._on_host_seen)
+            self._engine  = engine
+            engine.start()
+        except Exception as e:
+            self._queue.put(("log", f"Failed to start engine: {e}", "error"))
+            self._queue.put(("state", "error"))
+
+    # Serialises engine start/stop workers; _engine_gen counts Stop requests so a
+    # start that was queued before a Stop can tell it has been cancelled.
+    _engine_lock = threading.Lock()
+    _engine_gen = 0
+
     def _stop_engine(self):
         self._log("Stopping ProxyForce engine…", "info")
+        self._engine_gen += 1
         self._apply_state("stopping")
 
         def work():
-            eng = self._engine
-            if eng is not None:
-                eng.stop()
+            # Waits out a reconnect in progress, then stops whichever engine is
+            # current. Always reports "stopped": with no engine, or one that was
+            # already stopped, nothing else would, and the window sat on
+            # STOPPING… for good.
+            with self._engine_lock:
+                try:
+                    eng = self._engine
+                    if eng is not None:
+                        eng.stop()
+                except Exception as e:
+                    self._queue.put(("log", f"Stop failed: {e}", "error"))
+                finally:
+                    self._queue.put(("state", "stopped"))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -2863,6 +2970,14 @@ class ProxyForceApp(ctk.CTk):
         flight) can't start a second overlapping download/install."""
         if self._updates_busy:
             return
+        if manual:
+            # Asking by hand is a request to try again: forget that this build
+            # was given up on, so the prompt below can offer it.
+            st = updater.load_state()
+            if int(st.get("apply_attempts") or 0) >= 3:
+                st.pop("apply_attempts", None)
+                st.pop("apply_attempts_tag", None)
+                updater.save_state(st)
         pend = self._pending_staged()
         if pend:
             if manual:
@@ -2890,6 +3005,18 @@ class ProxyForceApp(ctk.CTk):
                         f"Up to date — v{updater.current_version()} ({chan})", THEME["muted"]))
                     if manual:
                         self._queue.put(("log", "No updates available.", "info"))
+                    return
+                # A build that failed to install three times is not offered
+                # again automatically (_pending_staged). Without this check the
+                # nightly run did not find it "pending", so it downloaded the
+                # same release again — every night, one more full copy on disk —
+                # and announced an update that could not then be installed.
+                st = updater.load_state()
+                if (st.get("apply_attempts_tag") == info.tag
+                        and int(st.get("apply_attempts") or 0) >= 3):
+                    self._queue.put(("upd_status",
+                        f"v{info.version} failed to install 3 times — "
+                        f"use Check for Updates to try again", THEME["accent"]))
                     return
                 self._queue.put(("log", f"Update {info.version} available — downloading…", "info"))
                 self._queue.put(("upd_status", f"Downloading {info.version}…", THEME["text"]))
@@ -3273,7 +3400,13 @@ class ProxyForceApp(ctk.CTk):
                         # never caught up. Everything new is read now; only
                         # the display below is capped.
                         chunk = f.read(_SB_LOG_READ_MAX)
-                        self._sb_log_pos = f.tell()
+                        # Stop at the last complete line: sing-box may be midway
+                        # through writing one, and its two halves would each be
+                        # parsed (and each fail to match) as a line of their own.
+                        cut = chunk.rfind(b"\n") + 1
+                        if cut or len(chunk) < _SB_LOG_READ_MAX:
+                            chunk = chunk[:cut]
+                        self._sb_log_pos += len(chunk)
                     lines = [_ANSI_RE.sub("", ln).strip() for ln in
                              chunk.decode("utf-8", errors="replace").splitlines()]
                     # Every line is checked for a failed connection — the tail
@@ -3333,11 +3466,61 @@ class ProxyForceApp(ctk.CTk):
         """One host's verdict changed. Runs on the Tk thread via _poll_queue."""
         self._scan_panel.upsert_site(record)
         if record.status != rep.MALICIOUS:
+            self._maybe_lift_block(record.host)
             return
         if record.host in self._flagged_seen:
             return
         self._flagged_seen.add(record.host)
         self._raise_alert(record)
+
+    def _sync_blocked(self, blocklist):
+        """Remember what is on the saved block list, so that a verdict arriving
+        for some other host costs a set lookup and not a config read."""
+        hosts = {rep.normalize_override(b) for b in (blocklist or [])}
+        hosts.discard("")
+        self._blocked_hosts = hosts
+
+    def _maybe_lift_block(self, host):
+        """Take `host` off the block list once nothing stands behind the block.
+
+        The scanner goes back to every blocked host on a timer (it has to: a
+        blocked host never connects, so nothing else would ever ask). When
+        every source that is switched on has looked again and none lists the
+        host, the block comes off by itself — it used to stay until somebody
+        found the row and cleared it by hand. Whether that point has been
+        reached is the scanner's call (may_unblock), and it is a strict one."""
+        if host not in self._blocked_hosts:
+            return
+        try:
+            if not self._scanner.may_unblock(host):
+                return
+        except Exception:
+            return
+        cfg = load_config()
+        blocked = list(cfg.get("rep_blocklist") or [])
+        keep = [b for b in blocked if rep.normalize_override(b) != host]
+        if len(keep) == len(blocked):
+            self._sync_blocked(blocked)
+            return
+        cfg["rep_blocklist"] = keep
+        if not save_config(cfg):
+            self._log(f"{host} is no longer listed by any source, but the "
+                      f"block list could not be saved — it stays blocked.",
+                      "error")
+            return
+        self._sync_blocked(keep)
+        self._settings_panel.set_values({"rep_blocklist": keep})
+        # A later flag on the same host is news again, and must block again.
+        self._flagged_seen.discard(host)
+        live = self._push_block_rules(cfg)
+        if live is False:
+            self._stage_rule_change()
+            self._log(f"{host} is no longer listed by any source. The engine "
+                      f"is still running the old reject rule — press APPLY "
+                      f"RULE CHANGES to restore access.", "warning")
+        else:
+            self._log(f"{host} is no longer listed by any source — unblocked.",
+                      "success")
 
     def _raise_alert(self, record):
         """Alert, then act. Alerting always happens; blocking is opt-in."""
@@ -3372,7 +3555,10 @@ class ProxyForceApp(ctk.CTk):
                 self._settings_panel.set_values({"rep_blocklist": blocklist})
             else:
                 self._log("Could not save the block list.", "error")
+                # Not blocked, so not "dealt with": try again when it is seen next.
+                self._flagged_seen.discard(record.host)
                 return
+        self._blocked_hosts.add(record.host)
 
         # 2. Enforce it now. The engine reloads its block rule-set from disk, so
         #    this needs no restart and nobody has to press anything.
@@ -3456,6 +3642,7 @@ class ProxyForceApp(ctk.CTk):
             return
         self._settings_panel.set_values({"rep_allowlist": allow,
                                          "rep_blocklist": blocked})
+        self._sync_blocked(blocked)
 
         # The scanner keeps its own copy of every verdict; bring it into line now
         # rather than leaving a stale FLAGGED row until the host is visited again.
@@ -3563,7 +3750,13 @@ class ProxyForceApp(ctk.CTk):
             self._tray_show()
         elif tag == "tray_start":
             self._tray_show()
-            self._start_engine()
+            # Already connected: "Start" must not cost a 10-40 s reconnect.
+            if self._last_state not in ("running", "waiting", "starting"):
+                # after(): _start_engine can open a message box, and a modal
+                # dialog opened from inside this loop stops the loop — the only
+                # path from every worker thread to the window — until someone
+                # answers it. Same for the update prompts below.
+                self.after(0, self._start_engine)
         elif tag == "tray_stop":
             self._stop_engine()
         elif tag == "upd_status":
@@ -3582,7 +3775,7 @@ class ProxyForceApp(ctk.CTk):
                 f"v{rver} ready to install", THEME["accent"])
             self._log(f"Update {rver} downloaded and verified.", "success")
             if rmanual:
-                self._prompt_install(rtag, rver)
+                self.after(0, self._prompt_install, rtag, rver)
             else:
                 self._notify_tray("ProxyForce update ready",
                                   f"v{rver} is ready — open ProxyForce to install.")
@@ -3590,9 +3783,9 @@ class ProxyForceApp(ctk.CTk):
             self._updates_busy = False
             self._btn_check_updates.configure(state="normal")
         elif tag == "upd_check":
-            self._check_for_updates(manual=item[1])
+            self.after(0, lambda m=item[1]: self._check_for_updates(manual=m))
         elif tag == "upd_apply":
-            self._apply_staged()
+            self.after(0, self._apply_staged)
         elif tag == "upd_do_apply":
             staged, install_dir = item[1], item[2]
             self._log("Installing update — ProxyForce will restart…", "info")

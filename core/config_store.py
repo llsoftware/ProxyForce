@@ -86,6 +86,15 @@ _DEFAULTS = {
     # whole record of the decision, so deleting a line puts the host straight
     # back under the scanner. See core/reputation.py:allowlist_match.
     "rep_allowlist": [],
+    # ── Windows Mobile Hotspot (see core/hotspot) ──
+    # On by default: it only ever acts when a hotspot is actually switched on,
+    # and a hotspot sharing any adapter but ProxyForce's hands its devices DNS
+    # answers that only work inside the tunnel — they load nothing at all.
+    "hotspot_share": True,
+    # Off by default: switching a radio on is the user's call. When on,
+    # ProxyForce starts the hotspot itself each time it connects, which also
+    # works when Windows' own Settings page refuses with "no internet".
+    "hotspot_autostart": False,
 }
 
 # Values obfuscated at rest in both stores. Base64 is obfuscation, NOT encryption
@@ -113,21 +122,34 @@ def _simple_deobfuscate(s: str) -> str:
 def _save_to_registry(config_dict: dict):
     """Write every value under HKLM\\SOFTWARE\\ProxyForce. Raises on failure
     (e.g. not elevated) so the caller can fall back to the JSON file."""
+    rows = _registry_rows(config_dict)      # validate everything BEFORE writing
     key = winreg.CreateKey(REG_ROOT, REG_KEY)
     try:
-        for k, v in config_dict.items():
-            if k in _SECRET_KEYS and v:
-                v = _simple_obfuscate(v)
-            if isinstance(v, bool):
-                winreg.SetValueEx(key, k, 0, winreg.REG_DWORD, int(v))
-            elif isinstance(v, int):
-                winreg.SetValueEx(key, k, 0, winreg.REG_DWORD, v)
-            elif isinstance(v, list):
-                winreg.SetValueEx(key, k, 0, winreg.REG_SZ, json.dumps(v))
-            else:
-                winreg.SetValueEx(key, k, 0, winreg.REG_SZ, str(v))
+        for name, typ, value in rows:
+            winreg.SetValueEx(key, name, 0, typ, value)
     finally:
         winreg.CloseKey(key)
+
+
+def _registry_rows(config_dict: dict) -> list:
+    """[(name, registry type, value)] for every setting. Raises ValueError for a
+    number a REG_DWORD cannot hold, so a bad value is refused up front instead of
+    aborting the write halfway with the earlier settings already changed."""
+    rows = []
+    for k, v in config_dict.items():
+        if k in _SECRET_KEYS and v:
+            v = _simple_obfuscate(v)
+        if isinstance(v, bool):
+            rows.append((k, winreg.REG_DWORD, int(v)))
+        elif isinstance(v, int):
+            if not 0 <= v <= 0xFFFFFFFF:
+                raise ValueError(f"{k}={v} is out of range")
+            rows.append((k, winreg.REG_DWORD, v))
+        elif isinstance(v, list):
+            rows.append((k, winreg.REG_SZ, json.dumps(v)))
+        else:
+            rows.append((k, winreg.REG_SZ, str(v)))
+    return rows
 
 
 def _save_to_file(config_dict: dict):
@@ -147,6 +169,16 @@ def save_config(config_dict: dict) -> bool:
     back to the file if the registry write fails, so there is a single source of
     truth that load_config() reads in the same priority order.
     """
+    # A value that cannot be stored is an error to report, not a reason to fall
+    # back: the file store would accept it, save_config would say "saved", and
+    # load_config (which prefers HKLM) would keep serving the old settings.
+    try:
+        _registry_rows(config_dict)
+        port = config_dict.get("port")
+        if port is not None and not 1 <= int(port) <= 65535:
+            return False
+    except (ValueError, TypeError):
+        return False
     try:
         _save_to_registry(config_dict)
         return True

@@ -199,6 +199,23 @@ class RestoreTests(_JdkCase):
         self.assertIn("corporate-root-ca", self.jdk.aliases)
         self.assertEqual([c for c in self.jdk.calls if "-delete" in c], [])
 
+    def test_never_runs_a_keytool_named_only_by_the_backup_file(self):
+        """The backup sits in a user-writable folder and restore() runs elevated.
+        A planted entry pointing at a made-up 'JDK' (with its own keytool.exe
+        beside it) must not get that program executed."""
+        fake = FakeJdk(os.path.join(self._tmp.name, "planted"), "modern")
+        java_trust._write_backup(
+            [{"keystore": fake.keystore,
+              "alias": f"{java_trust._ALIAS_PREFIX}-x"}])
+        self.assertFalse(java_trust.restore())
+        self.assertEqual(self.jdk.calls, [])
+        self.assertFalse(os.path.exists(java_trust._backup_path()))
+
+    def test_a_backup_that_is_not_a_list_is_discarded(self):
+        java_trust._write_backup({"keystore": "x"})
+        self.assertFalse(java_trust.restore())
+        self.assertFalse(os.path.exists(java_trust._backup_path()))
+
     def test_uninstalled_jdk_does_not_raise(self):
         java_trust.apply(self.pem)
         os.remove(self.jdk.keystore)

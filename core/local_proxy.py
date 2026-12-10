@@ -67,9 +67,22 @@ class LocalForwardProxy:
     plaintext HTTP as a forward-proxy GET (not CONNECT) and tunnelling CONNECT."""
 
     def __init__(self, upstream_host: str, upstream_port: int,
-                 username: str = "", password: str = "", on_log=None):
+                 username: str = "", password: str = "", on_log=None,
+                 local_answers=None):
         self.upstream_host = upstream_host
         self.upstream_port = int(upstream_port)
+        # (host, path) -> body for the few requests answered HERE instead of
+        # being relayed. In practice exactly one: Windows' NCSI web probe (see
+        # _local_answer). Hosts are compared lowercase and without a port.
+        self._local_answers = {}
+        for host, path, body in (local_answers or ()):
+            host = str(host or "").strip().lower().rstrip(".")
+            path = "/" + str(path or "").strip().lstrip("/")
+            if host:
+                self._local_answers[(host, path)] = (
+                    body if isinstance(body, bytes)
+                    else str(body).encode("utf-8", "replace"))
+        self.local_answers_served = 0
         self._auth = ""
         if username:
             raw = f"{username}:{password}".encode("utf-8", "replace")
@@ -196,6 +209,8 @@ class LocalForwardProxy:
                 return
             rl_parts[1] = b"http://" + host_hdr + rl_parts[1]
             request_line = b" ".join(rl_parts)
+        if self._local_answers and self._local_answer(client, rl_parts):
+            return
         rebuilt = [request_line]
         for h in lines[1:]:
             if not h:
@@ -229,6 +244,62 @@ class LocalForwardProxy:
             _pipe(up, client)
         finally:
             _close(up)
+
+    # ── requests answered locally (NCSI's connectivity probe) ────────────────────
+
+    def _local_answer(self, client: socket.socket, rl_parts) -> bool:
+        """Answer the request ourselves if it is one of `local_answers`. Returns
+        True if a response was sent (the caller must not relay it).
+
+        WHY (diagnosed 2026-12-09): Windows decides whether the ProxyForce
+        adapter "has internet" from ONE active web probe, retried about once
+        ~25 s after the adapter appears and then never again on its own. Relayed
+        upstream, that single GET inherits everything that can go wrong with the
+        corporate proxy in that one second — a 503, a slow auth round trip, a
+        logon-time network that is not fully up — and a miss is permanent: the
+        adapter sat at "no internet" for 11 days on the development machine
+        while every browser on it worked. Mobile Hotspot then shares some other
+        adapter or refuses to start, and Store/Spotlight/Teams go quiet.
+
+        Both routes NCSI's probe can take end here — the system-proxy http=
+        entry (absolute-form) and the TUN's port-80 rule (origin-form, already
+        normalized to absolute-form by the caller) — so answering it at this
+        one point covers both. The DNS half of the probe is answered the same
+        way, from a constant, in the sing-box config.
+
+        The trade-off is deliberate: while ProxyForce is running Windows is told
+        the adapter has internet even if the corporate proxy is down at that
+        moment. The reverse error is the one that cannot heal itself, so this is
+        the side to err on; the dashboard and NOT FORWARDED log still show a
+        dead proxy for what it is."""
+        if len(rl_parts) < 3 or rl_parts[0].upper() not in (b"GET", b"HEAD"):
+            return False
+        target = rl_parts[1]
+        if not target[:7].lower() == b"http://":
+            return False
+        hostport, slash, rest = target[7:].partition(b"/")
+        host = hostport.rsplit(b"@", 1)[-1].decode("latin1", "replace").lower()
+        if host.endswith(":80"):
+            host = host[:-3]
+        path = "/" + rest.split(b"?", 1)[0].decode("latin1", "replace")
+        body = self._local_answers.get((host.rstrip("."), path))
+        if body is None:
+            return False
+        head = (b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain\r\n"
+                b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
+                b"Cache-Control: max-age=30, must-revalidate\r\n"
+                b"Connection: close\r\n\r\n")
+        try:
+            client.sendall(head if rl_parts[0].upper() == b"HEAD" else head + body)
+        except Exception:
+            return True      # the client went away; nothing left to relay either
+        self.local_answers_served += 1
+        if self.local_answers_served == 1:
+            self._log(f"Answered Windows' connectivity probe (http://{host}{path}) "
+                      "locally — the ProxyForce adapter's 'Internet' status no "
+                      "longer depends on one request through the corporate proxy.")
+        return True
 
     # ── CONNECT (safety net for HTTPS sent to the http= entry) ───────────────────
 

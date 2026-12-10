@@ -70,8 +70,15 @@ class Win10SupervisorTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self._p = mock.patch.object(sbc, "_singbox_dir", return_value=self.tmp)
         self._p.start()
+        # A failed start puts back whatever a previous run left taken over. The
+        # REAL restore reads %ProgramData%\\ProxyForce and rewrites this machine's
+        # proxy settings — on a box whose internet runs through a live ProxyForce
+        # that cuts it off. No test may ever reach it.
+        self._r = mock.patch.object(SingBoxController, "_restore_system_proxy")
+        self.restore = self._r.start()
 
     def tearDown(self):
+        self._r.stop()
         self._p.stop()
 
     def test_retries_then_runs(self):
@@ -138,6 +145,17 @@ class Win10SupervisorTests(unittest.TestCase):
         self.assertEqual(c._launch_proc.call_count, 1, "no retry on a non-wintun error")
         self.assertEqual(c._cleanup_stale_tun.call_count, 0)
         self.assertEqual(c.state, SingBoxState.ERROR)
+        # ...and a takeover left behind by an earlier, killed run is undone, so
+        # the system proxy is not left pointing at a dead local port.
+        self.assertEqual(self.restore.call_count, 1)
+
+    def test_start_without_a_host_undoes_a_leftover_takeover(self):
+        states = []
+        c = SingBoxController(ProxyConfig(host="", port=8080),
+                              on_state_change=states.append)
+        c.start()
+        self.assertEqual(c.state, SingBoxState.ERROR)
+        self.assertEqual(self.restore.call_count, 1)
 
     def test_preflight_cleans_leftover_adapter(self):
         """A leftover adapter detected at preflight is cleaned before launch."""

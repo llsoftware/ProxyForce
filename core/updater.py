@@ -145,17 +145,29 @@ def _harden_acl(path: str):
     key = os.path.normcase(os.path.abspath(path))
     if key in _hardened_paths:
         return
-    commands = (
-        ["icacls", path, "/inheritance:r"],
-        ["icacls", path, "/grant:r", "*S-1-5-18:(OI)(CI)F",
-         "*S-1-5-32-544:(OI)(CI)F"],
-        ["icacls", path, "/setowner", "*S-1-5-32-544"],
-    )
-    for args in commands:
-        r = subprocess.run(args, capture_output=True, text=True,
-                           creationflags=_CREATE_NO_WINDOW, timeout=20)
-        if r.returncode:
-            raise PermissionError(f"could not protect update workspace: {r.stderr.strip()}")
+    from core import secure_store
+    want = secure_store.SDDL_ADMINS_ONLY
+    if not secure_store.is_protected(path, want):
+        # This used to be three icacls calls that removed INHERITED permissions
+        # and re-granted SYSTEM/Administrators. Explicit entries survived that,
+        # so a folder created ahead of time by an unprivileged user, carrying
+        # their own full-control entry, stayed theirs after "hardening" — and
+        # they could swap a verified build for another one before it ran
+        # elevated. Now the whole access list is replaced, and a folder that was
+        # not an administrator's to begin with is emptied first: nothing found
+        # in it can be believed.
+        try:
+            if secure_store.owned_by_someone_else(path):
+                removed = secure_store.empty_dir(path)
+                if removed:
+                    _applog(f"update workspace {path} did not belong to an "
+                            f"administrator — {removed} item(s) in it discarded")
+            secure_store.protect(path, want)
+        except OSError as e:
+            raise PermissionError(f"could not protect update workspace: {e}")
+        if not secure_store.is_protected(path, want):
+            raise PermissionError("could not protect update workspace: "
+                                  "permissions did not take")
     _hardened_paths.add(key)
 
 
@@ -797,6 +809,23 @@ def apply_worker(argv):
     valid = _validate_apply_transaction(staged, target, opts.get("apply-token"))
     if not valid:
         _applog("apply rejected: protected transaction validation failed")
+        # The GUI that started this has already quit to make way. Nothing was
+        # changed, so bring the installed build back rather than leaving the
+        # machine with no ProxyForce running until the next logon.
+        #
+        # Which build: the install folder recorded in the protected transaction,
+        # NEVER the --target argument. That argument is exactly what failed
+        # validation, and this process is elevated — starting whatever
+        # "ProxyForce.exe" it points at would hand an administrator's consent to
+        # a program of someone else's choosing.
+        try:
+            home = _recorded_target(staged)
+            exe = os.path.join(home, "ProxyForce.exe") if home else ""
+            if exe and os.path.isfile(exe):
+                _wait_pid_exit(wait_pid, timeout=30)
+                _spawn(exe, "--minimized")
+        except Exception as e:
+            _applog(f"could not relaunch the installed build: {e!r}")
         return False
     _applog(f"apply start: target={target} staged={staged} wait_pid={wait_pid}")
     exited = _wait_pid_exit(wait_pid, timeout=120)
@@ -873,6 +902,23 @@ def _bridge_legacy_apply(staged: str, target: str, wait_pid: int) -> bool:
     except Exception as e:
         _applog(f"legacy apply bridge FAILED: {e!r}")
         return False
+
+
+def _recorded_target(staged: str):
+    """The install folder written into this worker's own transaction by the
+    elevated GUI — read only if the worker really is running from inside the
+    protected update workspace. None otherwise."""
+    try:
+        root = ensure_secure_update_dir()
+        txdir = os.path.dirname(os.path.abspath(staged))
+        _assert_no_reparse(staged, root)
+        if os.path.normcase(os.path.dirname(txdir)) != os.path.normcase(os.path.abspath(root)):
+            return None
+        with open(os.path.join(txdir, "transaction.json"), "r", encoding="utf-8") as f:
+            target = json.load(f).get("target")
+        return target if isinstance(target, str) and os.path.isabs(target) else None
+    except Exception:
+        return None
 
 
 def _validate_apply_transaction(staged: str, target: str, token: str) -> bool:
@@ -1002,44 +1048,137 @@ def _await_new_build_health(proc, txdir: str) -> str:
         time.sleep(_HEALTH_INTERVAL)
 
 
+def _carry_foreign(backup: str, target: str) -> list:
+    """Move every top-level entry of `backup` that `target` does not have into
+    `target`. The release has exactly ProxyForce.exe and _internal at its root, so
+    anything else in the old install folder belongs to the user. Returns the names
+    that could not be moved (empty when nothing is left behind)."""
+    failed = []
+    try:
+        names = os.listdir(backup)
+    except OSError:
+        return failed
+    for name in names:
+        src = os.path.join(backup, name)
+        dst = os.path.join(target, name)
+        if os.path.lexists(dst):
+            continue                     # the new build has it; the old one goes
+        try:
+            _retry(lambda s=src, d=dst: os.rename(s, d), tries=3, delay=0.5)
+            _applog(f"kept non-ProxyForce item across the update: {name}")
+        except Exception as e:
+            _applog(f"could not move {name} back into the install folder: {e!r}")
+            failed.append(name)
+    return failed
+
+
+# Folders inside the install tree that hold SITE data the user may add to. The
+# release never ships these files, so a plain swap would silently drop them.
+_SITE_DIRS = (os.path.join("_internal", "ca"),)
+
+
+def _carry_site_files(backup: str, target: str):
+    """Copy files the user added to a site-data folder (a corporate CA beside the
+    shipped trust bundle) from the old install into the new one. Only files the
+    new build does not already have; best-effort, never fails the swap."""
+    for rel in _SITE_DIRS:
+        src_dir = os.path.join(backup, rel)
+        dst_dir = os.path.join(target, rel)
+        try:
+            names = os.listdir(src_dir)
+        except OSError:
+            continue
+        for name in names:
+            src = os.path.join(src_dir, name)
+            dst = os.path.join(dst_dir, name)
+            if not os.path.isfile(src) or os.path.lexists(dst):
+                continue
+            try:
+                os.makedirs(dst_dir, exist_ok=True)
+                shutil.copy2(src, dst)
+                _applog(f"kept site file across the update: {os.path.join(rel, name)}")
+            except Exception as e:
+                _applog(f"could not keep site file {os.path.join(rel, name)}: {e!r}")
+
+
 def _apply_swap(staged: str, target: str, relaunch: str) -> bool:
-    """Back up the install dir, copy the staged build in, relaunch it, and roll back
-    if the copy is incomplete or the new build doesn't stay up. Returns True on a
-    committed, healthy swap."""
+    """Build the new install beside the current one, swap the two with a pair of
+    renames, relaunch, and roll back if the new build doesn't stay up. Returns
+    True on a committed, healthy swap.
+
+    The copy used to go straight INTO the install folder after the old build had
+    been moved aside: for as long as it ran — seconds, or minutes under a virus
+    scanner — the machine had no complete ProxyForce where the logon task looks
+    for one, and a power cut then left nothing that could start, with no code
+    able to run to repair it. Now the slow part happens in `<install>.new` while
+    the working build is untouched, and the only moment without an install is
+    the instant between two renames."""
     target_exe = os.path.join(target, "ProxyForce.exe")
     backup = target.rstrip("\\/") + ".old"
+    fresh = target.rstrip("\\/") + ".new"
 
+    # `moved` is the ONLY thing that says `backup` holds the install we just set
+    # aside. Without it, a leftover `.old` from an earlier run that could not be
+    # deleted made the rename below fail, the handler then saw "a backup exists",
+    # and the rollback deleted the untouched, working install to restore that
+    # stale remnant in its place.
+    moved = False
     try:
         if os.path.isdir(backup):
+            # A leftover from an earlier update. It may still hold the user's own
+            # files that could not be moved back then — try once more, then drop it.
+            _carry_foreign(backup, target)
             shutil.rmtree(backup, ignore_errors=True)
-        _retry(lambda: os.rename(target, backup), tries=20)   # move old aside
+            if os.path.isdir(backup):
+                stale = backup
+                backup = f"{stale}.{int(time.time())}"
+                _applog(f"leftover {stale} could not be removed — "
+                        f"using {backup} for this update's backup")
+        if os.path.lexists(fresh):                # an interrupted earlier attempt
+            _retry(lambda: shutil.rmtree(fresh), tries=5, delay=1.0)
         # dirs_exist_ok so a retry after a partial copy doesn't trip FileExistsError.
-        _retry(lambda: shutil.copytree(staged, target, dirs_exist_ok=True))  # install new
+        _retry(lambda: shutil.copytree(staged, fresh, dirs_exist_ok=True))  # build new
         # copytree can raise — or even return cleanly — after copying MOST files
         # (e.g. AV real-time scanning transiently locks/quarantines a freshly-written
-        # file) and still leave `target` populated with everything else. Verify the
+        # file) and still leave the folder populated with everything else. Verify the
         # WHOLE tree against the signature-verified `staged` source, not just one
         # hardcoded file, and re-copy anything that doesn't match before giving up.
         def _reheal():
-            bad = _verify_tree(staged, target)
+            bad = _verify_tree(staged, fresh)
             if not bad:
                 return
             for rel in bad:
-                dst = os.path.join(target, rel)
+                dst = os.path.join(fresh, rel)
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 shutil.copy2(os.path.join(staged, rel), dst)
-            bad2 = _verify_tree(staged, target)
+            bad2 = _verify_tree(staged, fresh)
             if bad2:
                 raise RuntimeError(f"copy incomplete: {len(bad2)} file(s) differ/missing "
                                    f"(e.g. {bad2[:5]})")
         _retry(_reheal, tries=5, delay=1.0)
+        # A corporate CA dropped into _internal\ca is site data, not part of the
+        # release: the new build needs it the moment it reconnects.
+        _carry_site_files(target, fresh)
+        # Everything is in place. Now, and only now, touch the working install.
+        _retry(lambda: os.rename(target, backup), tries=20)   # move old aside
+        moved = True
+        _retry(lambda: os.rename(fresh, target), tries=20)    # move new in
         _applog("swap ok")
     except Exception as e:
-        _applog(f"swap FAILED: {e!r} — rolling back")
-        if os.path.isdir(backup):
+        if moved and os.path.isdir(backup):
+            _applog(f"swap FAILED: {e!r} — rolling back")
             _rollback_to_backup(target, backup, target_exe, relaunch)
-        elif os.path.isfile(target_exe):
-            _spawn(target_exe, relaunch)
+            shutil.rmtree(fresh, ignore_errors=True)
+        else:
+            # Nothing was moved, so the current install is intact: keep it.
+            _applog(f"swap FAILED before the install was touched: {e!r} — "
+                    f"keeping the current build")
+            shutil.rmtree(fresh, ignore_errors=True)
+            if os.path.isfile(target_exe):
+                try:
+                    _spawn(target_exe, relaunch)
+                except Exception as e2:
+                    _applog(f"relaunch of the current build failed: {e2!r}")
         return False
 
     # A retry of the SAME transaction (e.g. a manual re-install after a prior
@@ -1077,11 +1216,21 @@ def _apply_swap(staged: str, target: str, relaunch: str) -> bool:
     # attempt leave remnants behind — retry before giving up, since a lingering
     # .old folder after an otherwise-healthy update is just confusing clutter, not
     # a failure, but should still be cleaned up whenever possible.
-    try:
-        _retry(lambda: shutil.rmtree(backup) if os.path.isdir(backup) else None,
-               tries=5, delay=1.0)
-    except Exception as e:
-        _applog(f"backup cleanup failed (non-fatal, update still succeeded): {e!r}")
+    #
+    # The install folder was moved aside WHOLE, so anything in it that is not part
+    # of ProxyForce (the zip was extracted into a folder the user also keeps other
+    # things in) is sitting in the backup. Move it back before the backup goes —
+    # deleting it would destroy files that were never ours.
+    left = _carry_foreign(backup, target)
+    if left:
+        _applog(f"{len(left)} item(s) that are not part of ProxyForce could not be "
+                f"moved back (e.g. {left[:5]}) — they are kept in {backup}")
+    else:
+        try:
+            _retry(lambda: shutil.rmtree(backup) if os.path.isdir(backup) else None,
+                   tries=5, delay=1.0)
+        except Exception as e:
+            _applog(f"backup cleanup failed (non-fatal, update still succeeded): {e!r}")
     _applog("apply complete")
     return True
 

@@ -84,8 +84,13 @@ import json
 import base64
 import hashlib
 import ctypes
+import logging
 import winreg
 import subprocess
+
+from core import takeover_state
+
+_LOG = logging.getLogger("proxyforce.env_certs")
 
 _USER_KEY = r"Environment"
 _MACHINE_KEY = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
@@ -428,7 +433,8 @@ def _snapshot() -> dict:
                     except FileNotFoundError:
                         entry[name] = None
         except OSError:
-            entry = {name: None for name in _ALL_VAR_NAMES}
+            # Unreadable is not "nothing set": None makes restore leave it alone.
+            entry = None
         snap[scope] = entry
     return snap
 
@@ -443,14 +449,19 @@ def _describe(snap: dict) -> str:
     return ", ".join(parts)
 
 
+def _values(bundle: str, corporate: str) -> dict:
+    values = {name: bundle for name in _BUNDLE_VARS}
+    values.update({name: corporate for name in _EXTRA_VARS})
+    return values
+
+
 def _set(bundle: str, corporate: str):
     """Write every CA variable into both the machine and the current user's
     environment. Unlike env_proxy there is no 'delete when empty' branch: both
     paths are always non-empty by the time apply() calls this (it fails closed
     before reaching here), and a half-written group is the failure mode that
     breaks TLS."""
-    values = {name: bundle for name in _BUNDLE_VARS}
-    values.update({name: corporate for name in _EXTRA_VARS})
+    values = _values(bundle, corporate)
     for scope, hive in _HIVES.items():
         try:
             with winreg.OpenKey(hive, _SUBKEYS[scope], 0, winreg.KEY_SET_VALUE) as k:
@@ -462,12 +473,15 @@ def _set(bundle: str, corporate: str):
 
 
 def _restore(snap: dict):
+    """Write a restore PLAN back: a hive or a name that is not in it is left
+    exactly as it is (see core/takeover_state)."""
     for scope, hive in _HIVES.items():
         entry = snap.get(scope) or {}
+        if not entry:
+            continue
         try:
             with winreg.OpenKey(hive, _SUBKEYS[scope], 0, winreg.KEY_SET_VALUE) as k:
-                for name in _ALL_VAR_NAMES:
-                    stored = entry.get(name)
+                for name, stored in entry.items():
                     if stored is None:
                         try:
                             winreg.DeleteValue(k, name)
@@ -540,10 +554,20 @@ def apply(corporate_ca: str = "") -> dict:
     stats["previous"] = ""
     if not stats["ok"]:
         return stats
-    if _read_backup() is None:
-        snap = _snapshot()
-        _write_backup(snap)
-        stats["previous"] = _describe(snap)
+    applied = takeover_state.expected(
+        _values(bundle_path(), corporate_path()), _HIVES)
+    current = _snapshot()
+    original, old_applied = takeover_state.load(_backup_path())
+    if original is None:
+        original = takeover_state.fresh_original(current, applied)
+        stats["previous"] = _describe(original)
+    elif old_applied is not None:
+        # Left over from a run that was killed: still the original, except for
+        # whatever someone else has changed since.
+        original = takeover_state.adopt(original, old_applied, applied, current)
+    # Saved before anything is changed; raises if it cannot be (no way back
+    # without it, so the environment is then left alone).
+    takeover_state.save(_backup_path(), original, applied)
     _set(bundle_path(), corporate_path())
     return stats
 
@@ -552,10 +576,16 @@ def restore() -> bool:
     """Restore the snapshotted CA variables. Idempotent: no backup -> no-op.
     The generated bundle files are left on disk deliberately — they are inert
     once nothing points at them, and stay useful for a manual `curl --cacert`."""
-    snap = _read_backup()
-    if snap is None:
+    original, applied = takeover_state.load(_backup_path())
+    if original is None:
+        _clear_backup()
         return False
-    _restore(snap)
+    plan = takeover_state.plan_restore(original, applied, _snapshot())
+    left = takeover_state.skipped(original, plan)
+    if left:
+        _LOG.info("env_certs: left as found, changed by something else while "
+                  "ProxyForce was connected: %s", ", ".join(left))
+    _restore(plan)
     _clear_backup()
     return True
 

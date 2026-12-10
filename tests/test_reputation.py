@@ -275,6 +275,39 @@ class TieringTests(_ScannerCase):
         self._settle(s)
         self.assertEqual(s.sites()[0].verdict.status, rep.ERROR)
 
+    def test_a_feed_detection_survives_a_safe_browsing_failure(self):
+        """Regression: the feeds flagged a host, then Safe Browsing failed for the
+        rest of the batch — and the whole batch, the detection included, was
+        written off as 'error'. The host was never flagged or blocked for as long
+        as Safe Browsing stayed broken (a bad key, an exhausted quota)."""
+        for failure in (RuntimeError("network down"), RateLimited("429")):
+            feeds = _FakeFeeds(bad={"evil.example"})
+            gsb = _FakeGSB(raises=failure)
+            s = self._scanner(feeds=feeds, gsb=gsb)
+            s.start()
+            s.observe("evil.example", 443, "proxy", "c1")
+            s.observe("ok.example", 443, "proxy", "c2")
+            deadline = time.time() + 3
+            verdicts = {}
+            while time.time() < deadline:
+                verdicts = {r.host: r.verdict for r in s.sites()}
+                if verdicts.get("evil.example") is not None:
+                    break
+                time.sleep(0.02)
+            s.stop()
+            self.assertIsNotNone(verdicts.get("evil.example"), failure)
+            self.assertEqual(verdicts["evil.example"].status, rep.MALICIOUS, failure)
+            self.assertEqual(verdicts["evil.example"].source, "feeds")
+
+    def test_connection_ids_per_site_are_bounded(self):
+        s = self._scanner(cfg=dict(CFG_ALL, rep_scan=False))
+        s.start()
+        for i in range(rep._MAX_CONN_IDS + 50):
+            s.observe("busy.example", 443, "proxy", f"c{i}")
+        ids = s.conn_ids_for("busy.example")
+        self.assertEqual(len(ids), rep._MAX_CONN_IDS)
+        self.assertIn(f"c{rep._MAX_CONN_IDS + 49}", ids)
+
     def test_scanning_disabled_still_lists_sites_but_never_looks_them_up(self):
         gsb = _FakeGSB()
         s = self._scanner(cfg=dict(CFG_ALL, rep_scan=False), gsb=gsb)
@@ -862,6 +895,265 @@ class MatchingTests(unittest.TestCase):
             rep.allowlist_match("www.google.com", ["evil.test", "google.com"]),
             "google.com")
         self.assertEqual(rep.allowlist_match("example.com", ["google.com"]), "")
+
+
+class _PageFeeds(_FakeFeeds):
+    """Feeds that also list single pages on some hosts."""
+
+    def __init__(self, bad=(), pages=()):
+        super().__init__(bad)
+        self.pages = set(pages)
+        self.failing = {}
+
+    def page_listed(self, host):
+        return "openphish" if host in self.pages else None
+
+    def errors(self):
+        return dict(self.failing)
+
+
+class _Manual(_ScannerCase):
+    """Drives the fast path by hand — no threads, nothing to wait for."""
+
+    def _drain(self, s):
+        batch = s._take_batch()
+        if batch:
+            try:
+                s._scan_batch(batch, s.cfg)
+            except Exception as e:
+                with s._lock:
+                    left = [h for h in batch if h in s._inflight]
+                s._fail_batch(left, str(e))
+        return batch
+
+    def _lapse(self, s, host):
+        s._cache[host].expires_at = time.time() - 1
+
+
+FEEDS_ONLY = {"rep_scan": True, "rep_feeds": True, "rep_gsb_key": "", "rep_vt_key": ""}
+
+
+class BlockRecheckTests(_Manual):
+    """A blocked host stops connecting, so nothing ever asked about it again
+    and a block was for ever."""
+
+    def test_a_block_whose_reason_is_gone_may_be_lifted(self):
+        feeds = _FakeFeeds(bad={"evil.example"})
+        s = self._scanner(cfg=FEEDS_ONLY, feeds=feeds)
+        s.observe("evil.example", 443, "proxy", "c1")
+        self._drain(s)
+        self.assertEqual(s._cache["evil.example"].status, rep.MALICIOUS)
+        s.cfg["rep_blocklist"] = ["evil.example"]
+        self.assertFalse(s.may_unblock("evil.example"))
+        self.assertEqual(s._requeue_lapsed(), 0)         # still standing
+
+        feeds.bad = set()                                # the feed dropped it
+        self._lapse(s, "evil.example")
+        self.assertEqual(s._requeue_lapsed(), 1)
+        self.assertFalse(s.may_unblock("evil.example"))  # asked, not answered
+        self._drain(s)
+        self.assertNotEqual(s._cache["evil.example"].status, rep.MALICIOUS)
+        self.assertTrue(s.may_unblock("evil.example"))
+
+    def test_a_block_that_is_still_listed_stays(self):
+        feeds = _FakeFeeds(bad={"evil.example"})
+        s = self._scanner(cfg=FEEDS_ONLY, feeds=feeds)
+        s.observe("evil.example", 443, "proxy", "c1")
+        self._drain(s)
+        s.cfg["rep_blocklist"] = ["evil.example"]
+        self._lapse(s, "evil.example")
+        s._requeue_lapsed()
+        self._drain(s)
+        self.assertEqual(s._cache["evil.example"].status, rep.MALICIOUS)
+        self.assertFalse(s.may_unblock("evil.example"))
+
+    def test_a_block_from_an_earlier_session_is_asked_about(self):
+        """Nothing is left of the verdict but the list entry itself."""
+        s = self._scanner(cfg=dict(FEEDS_ONLY, rep_blocklist=["old.example"]))
+        s.note_blocked(["old.example"])
+        self.assertFalse(s.may_unblock("old.example"))
+        self.assertEqual(s._requeue_lapsed(), 1)
+        self._drain(s)
+        self.assertTrue(s.may_unblock("old.example"))
+
+    def test_nobody_being_able_to_answer_lifts_nothing(self):
+        """'Could not ask' is not 'no longer listed'."""
+        cfg = dict(CFG_ALL, rep_feeds=False, rep_gsb_key="k", rep_vt_key="")
+        gsb = _FakeGSB(bad={"evil.example"})
+        s = self._scanner(cfg=cfg, gsb=gsb)
+        s.observe("evil.example", 443, "proxy", "c1")
+        self._drain(s)
+        self.assertEqual(s._cache["evil.example"].status, rep.MALICIOUS)
+        s.cfg["rep_blocklist"] = ["evil.example"]
+        gsb.raises = RuntimeError("proxy refused the connection")
+        self._lapse(s, "evil.example")
+        s._requeue_lapsed()
+        self._drain(s)
+        self.assertEqual(s._cache["evil.example"].status, rep.MALICIOUS)
+        self.assertEqual(s._sites["evil.example"].status, rep.MALICIOUS)
+        self.assertFalse(s.may_unblock("evil.example"))
+        # ...and it is asked about again soon, not in a day.
+        self.assertLess(s._cache["evil.example"].expires_at, time.time() + 3600)
+
+    def test_a_switched_off_scanner_asks_nothing(self):
+        s = self._scanner(cfg={"rep_scan": False, "rep_feeds": True,
+                               "rep_blocklist": ["old.example"]})
+        self.assertEqual(s._requeue_lapsed(), 0)
+
+    def test_an_overridden_host_is_not_rechecked(self):
+        s = self._scanner(cfg=dict(FEEDS_ONLY, rep_blocklist=["old.example"],
+                                   rep_allowlist=["old.example"]))
+        self.assertEqual(s._requeue_lapsed(), 0)
+
+    def test_not_lifted_until_the_second_opinion_is_in(self):
+        """Safe Browsing answering 'clean' must not release a host while
+        VirusTotal — which may be the one that condemned it — has yet to."""
+        cfg = dict(CFG_ALL, rep_gsb_key="k", rep_vt_key="v",
+                   rep_blocklist=["old.example"])
+        s = self._scanner(cfg=cfg)
+        s.note_blocked(["old.example"])
+        s._requeue_lapsed()
+        self._drain(s)
+        self.assertEqual(s._cache["old.example"].status, rep.CLEAN)
+        self.assertFalse(s.may_unblock("old.example"))
+        self.assertEqual(list(s._vt_backlog), ["old.example"])
+        s._record("old.example", rep.Verdict(
+            "old.example", rep.CLEAN, "virustotal", "0/90 engines flagged it",
+            checks={"virustotal": rep.CLEAN}))
+        self.assertTrue(s.may_unblock("old.example"))
+
+    def test_virustotal_is_asked_again_about_a_host_it_condemned(self):
+        cfg = dict(CFG_ALL, rep_gsb_key="k", rep_vt_key="v")
+        vt = _FakeVT(answers={"evil.example": ("malicious", "9/90 engines flagged it")})
+        s = self._scanner(cfg=cfg, vt=vt)
+        s.start()
+        s.observe("evil.example", 443, "proxy", "c1")
+        deadline = time.time() + 3
+        while time.time() < deadline and (
+                s._cache.get("evil.example") is None
+                or s._cache["evil.example"].status != rep.MALICIOUS):
+            time.sleep(0.01)
+        self.assertEqual(s._cache["evil.example"].status, rep.MALICIOUS)
+        s.cfg["rep_blocklist"] = ["evil.example"]
+        self._lapse(s, "evil.example")
+        s._requeue_lapsed()
+        deadline = time.time() + 3
+        while time.time() < deadline and len(vt.seen) < 2:
+            time.sleep(0.01)
+        self.assertEqual(vt.seen, ["evil.example", "evil.example"])
+        time.sleep(0.1)
+        self.assertEqual(s._cache["evil.example"].status, rep.MALICIOUS)
+        self.assertFalse(s.may_unblock("evil.example"))
+
+
+class PageListingVerdictTests(_Manual):
+
+    def test_a_page_listing_needs_a_second_source_to_condemn_the_site(self):
+        cfg = dict(CFG_ALL, rep_gsb_key="k", rep_vt_key="")
+        s = self._scanner(cfg=cfg, feeds=_PageFeeds(pages={"sharing.example"}))
+        s.observe("sharing.example", 443, "proxy", "c1")
+        self._drain(s)
+        verdict = s._cache["sharing.example"]
+        self.assertEqual(verdict.status, rep.UNKNOWN)
+        self.assertIn("one page", verdict.detail)
+        self.assertEqual(verdict.checks, {"feeds": rep.UNKNOWN,
+                                          "safebrowsing": rep.CLEAN})
+        self.assertEqual(s.recent_flags(), [])
+
+    def test_a_page_listing_the_second_source_confirms_is_flagged(self):
+        cfg = dict(CFG_ALL, rep_gsb_key="k", rep_vt_key="")
+        s = self._scanner(cfg=cfg, feeds=_PageFeeds(pages={"phish.example"}),
+                          gsb=_FakeGSB(bad={"phish.example"}))
+        s.observe("phish.example", 443, "proxy", "c1")
+        self._drain(s)
+        verdict = s._cache["phish.example"]
+        self.assertEqual(verdict.status, rep.MALICIOUS)
+        self.assertEqual(verdict.source, "safebrowsing")
+
+    def test_with_nobody_to_ask_a_page_listing_still_flags(self):
+        """Feeds only: there is no second opinion to be had, and the feature was
+        switched on to stop phishing."""
+        s = self._scanner(cfg=FEEDS_ONLY, feeds=_PageFeeds(pages={"phish.example"}))
+        s.observe("phish.example", 443, "proxy", "c1")
+        self._drain(s)
+        verdict = s._cache["phish.example"]
+        self.assertEqual(verdict.status, rep.MALICIOUS)
+        self.assertIn("a page on this site", verdict.detail)
+
+    def test_a_page_listing_goes_to_the_front_of_the_virustotal_queue(self):
+        cfg = dict(CFG_ALL, rep_gsb_key="k", rep_vt_key="v")
+        s = self._scanner(cfg=cfg, feeds=_PageFeeds(pages={"sharing.example"}))
+        for host in ("a.example", "b.example", "sharing.example"):
+            s.observe(host, 443, "proxy", "c1")
+        self._drain(s)
+        self.assertEqual(s._vt_backlog[0], "sharing.example")
+
+
+class ScannerHousekeepingTests(_Manual):
+
+    def test_the_virustotal_backlog_holds_a_host_once(self):
+        """Each hourly re-scan appended the host again while the daily cap held
+        VirusTotal up."""
+        cfg = dict(CFG_ALL, rep_gsb_key="", rep_vt_key="v")
+        s = self._scanner(cfg=cfg)
+        s.observe("example.com", 443, "proxy", "c1")
+        self._drain(s)
+        for _ in range(3):
+            s._cache["example.com"].expires_at = time.time() - 1
+            s.observe("example.com", 443, "proxy", "c2")
+            self._drain(s)
+        self.assertEqual(list(s._vt_backlog), ["example.com"])
+        self.assertEqual(s._next_vt_host(), "example.com")
+        self.assertEqual(s._vt_queued, set())
+
+    def test_a_failing_feed_is_reported_once_and_shown(self):
+        logs = []
+        feeds = _PageFeeds()
+        s = self._scanner(cfg=FEEDS_ONLY, feeds=feeds)
+        s._on_log = lambda m, level: logs.append((level, m))
+        feeds.failing = {"urlhaus": "410 Gone: exports need an Auth-Key"}
+        s._refresh_feeds(s.cfg)
+        s._refresh_feeds(s.cfg)
+        warnings = [m for level, m in logs if level == "warning"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("urlhaus", warnings[0])
+        self.assertIn("Auth-Key", warnings[0])
+        st = {p["name"]: p for p in s.provider_status()}["feeds"]
+        self.assertEqual(st["state"], rep.P_LIMITED)
+        self.assertIn("Auth-Key", st["detail"])
+        state, headline = s.overall_state()
+        self.assertEqual(state, rep.P_LIMITED)
+        self.assertIn("Auth-Key", headline)
+
+        feeds.failing = {}
+        s._refresh_feeds(s.cfg)
+        self.assertTrue(any("refreshing again" in m for _l, m in logs))
+
+    def test_the_sites_table_is_bounded(self):
+        real = rep._MAX_SITES
+        rep._MAX_SITES = 20
+        try:
+            s = self._scanner(cfg={"rep_scan": False})
+            s._record("evil.example", rep.Verdict("evil.example", rep.MALICIOUS,
+                                                  "feeds", "listed"))
+            for i in range(60):
+                s.observe(f"host{i}.example", 443, "proxy", "c")
+            self.assertLessEqual(len(s._sites), 20)
+            self.assertIn("evil.example", s._sites)      # flagged rows stay
+            self.assertIn("host59.example", s._sites)
+        finally:
+            rep._MAX_SITES = real
+
+    def test_lapsed_verdicts_leave_memory_but_a_lapsed_flag_stays(self):
+        s = self._scanner(cfg=FEEDS_ONLY)
+        now = time.time()
+        s._cache["gone.example"] = rep.Verdict("gone.example", rep.CLEAN, "feeds",
+                                               "", expires_at=now - 5)
+        s._cache["evil.example"] = rep.Verdict("evil.example", rep.MALICIOUS,
+                                               "feeds", "", expires_at=now - 5)
+        s._save_cache(force=True)
+        self.assertNotIn("gone.example", s._cache)
+        self.assertIn("evil.example", s._cache)
 
 
 if __name__ == "__main__":
